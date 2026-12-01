@@ -4,13 +4,9 @@ import { memoryService } from "./memory.service";
 import { notionService } from "./productivity/notion.service";
 import { aiService } from "./ai.service";
 import { actionLogService } from "./action-log.service";
+import { userStateService } from "./user-state.service";
 import { loggerFactory } from "../utils/logger.service";
-import {
-  Action,
-  ActionParameter,
-  ActionSuggester,
-  SuggestedAction,
-} from "../interfaces/action.interface";
+import { planService } from "./plan.service";
 
 const logger = loggerFactory.getLogger("ActionManagerService");
 
@@ -149,11 +145,46 @@ class ActionManager {
       throw new Error(`Action ${actionId} not found.`);
     }
 
+    const featureGateByAction: Record<string, string> = {
+      "generate-image": "imageGeneration",
+    };
+    const requiredFeature = featureGateByAction[actionId];
+    if (requiredFeature) {
+      const gatedUserId = options.userId || parameters.userId;
+      if (!gatedUserId) {
+        const error: Error & { status?: number } = new Error(
+          `${action.name} requires an authenticated user.`
+        );
+        error.status = 403;
+        throw error;
+      }
+
+      const allowed = await planService.userHasFeature(gatedUserId, requiredFeature);
+      if (!allowed) {
+        const error: Error & { status?: number } = new Error(
+          "Image generation requires the Max plan."
+        );
+        error.status = 403;
+        throw error;
+      }
+    }
+
     logger.info(`Executing action: ${action.name} (${actionId})`);
 
-    // Validate and add default values for parameters
+    // Inject contextual parameters BEFORE validation so actions can
+    // declare them as required and still receive them from chat context
     const finalParameters: Record<string, any> = { ...parameters };
+    if (options.userId) {
+      finalParameters.userId = options.userId;
+    }
+    if (options.sessionId) {
+      finalParameters.sessionId = options.sessionId;
+    }
+    if (options.messageId) {
+      finalParameters.messageId = options.messageId;
+    }
 
+    // Validate and add default values for parameters
     for (const param of action.parameters) {
       // Check if required parameter is missing
       if (
@@ -186,17 +217,6 @@ class ActionManager {
           `Using default value for optional parameter ${param.name}: ${param.defaultValue}`
         );
       }
-    }
-
-    // Add contextual parameters
-    if (options.userId) {
-      finalParameters.userId = options.userId;
-    }
-    if (options.sessionId) {
-      finalParameters.sessionId = options.sessionId;
-    }
-    if (options.messageId) {
-      finalParameters.messageId = options.messageId;
     }
 
     try {
@@ -242,76 +262,156 @@ class ActionManager {
     }
   }
 
+  private escapeRegex(str: string): string {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
   /**
-   * Get suggested actions based on user input (or AI response)
+   * Build a regex for a keyword.  Single-word keywords use a simple word-
+   * boundary match.  Multi-word keywords allow **one optional filler word**
+   * between each keyword word so that "generate image" still matches
+   * "generate an image" or "generate the image".
    */
-  async getSuggestedActions(
-    userId: string,
-    inputText: string
-  ): Promise<SuggestedAction[]> {
-    const lowerCaseInput = inputText.toLowerCase();
-    const suggestedActions: SuggestedAction[] = [];
+  private buildKeywordRegex(keyword: string): RegExp {
+    const words = keyword.trim().split(/\s+/);
+    if (words.length <= 1) {
+      return new RegExp("\\b" + this.escapeRegex(words[0]), "gi");
+    }
+    // Join words allowing 0-1 filler words between each pair
+    const pattern = words
+      .map((w) => this.escapeRegex(w))
+      .join("\\s+(?:\\S+\\s+)?");
+    return new RegExp("\\b" + pattern, "gi");
+  }
 
-    // Get active context types for the user
-    // Ensure contextService is imported and accessible
-    // const userContext = await contextService.getContext(userId);
-    // const activeContextTypes = userContext.map((ctx) => ctx.type);
-    // For now, assume context check is less critical or handled differently
+  /**
+   * Check if a keyword occurrence at a specific index is negated
+   * by a preceding word like "don't", "no", "not", etc.
+   */
+  private isNegatedAt(text: string, matchIndex: number): boolean {
+    const preceding = text
+      .substring(Math.max(0, matchIndex - 40), matchIndex)
+      .trim();
+    const words = preceding.split(/\s+/).slice(-3);
+    const nearbyText = words.join(" ");
+    return /\b(don'?t|do not|cannot|can'?t|won'?t|shouldn'?t|wouldn'?t|no|not|never|without|stop|avoid)\b/i.test(
+      nearbyText
+    );
+  }
 
-    // Iterate through all actions
-    for (const action of this.getAllActions()) {
-      let score = 0;
-      const lowerActionName = action.name.toLowerCase();
-      const lowerActionDesc = action.description?.toLowerCase() || "";
+  /**
+   * Count non-negated keyword matches for an action in a text.
+   * - Uses word boundary at keyword start to prevent "degenerate" matching "generate",
+   *   but allows suffixes so "images", "drawing", "painting" still match.
+   * - Multi-word keywords tolerate one filler word between parts so
+   *   "generate an image" matches the "generate image" keyword.
+   * - Checks ALL occurrences: "I don't want an image, but generate an image" → "image" counts
+   *   because the second occurrence is not negated.
+   * - Sorts keywords longest-first and skips single-word keywords that are substrings
+   *   of an already-matched multi-word keyword, preventing "create image" + "image" double-count.
+   */
+  private countKeywordMatches(text: string, action: Action): number {
+    if (!action.keywords?.length) return 0;
+    const lowerText = text.toLowerCase();
 
-      // Context relevance check removed for simplicity, focus on keywords/name
-      // if (action.contextTypes) { ... }
+    // Sort longest first so multi-word keywords claim priority
+    const sorted = [...action.keywords].sort((a, b) => b.length - a.length);
+    const matched: string[] = [];
+    let count = 0;
 
-      // Check for keyword matches
-      let keywordMatchCount = 0;
-      if (action.keywords) {
-        action.keywords.forEach((keyword) => {
-          if (lowerCaseInput.includes(keyword.toLowerCase())) {
-            keywordMatchCount++;
-          }
-        });
-        // Higher score based on keyword density/presence
-        if (keywordMatchCount > 0 && action.keywords.length > 0) {
-          // Scale score more aggressively, up to 0.7 for matching all keywords
-          score += keywordMatchCount * 0.4;
+    for (const keyword of sorted) {
+      const lowerKeyword = keyword.toLowerCase();
+
+      // Skip if this keyword is a substring of an already-matched keyword
+      // e.g. "image" is inside "create image" → skip to avoid double-count
+      if (matched.some((mk) => mk.includes(lowerKeyword))) {
+        continue;
+      }
+
+      const regex = this.buildKeywordRegex(lowerKeyword);
+      let m: RegExpExecArray | null;
+      let hasNonNegatedMatch = false;
+
+      while ((m = regex.exec(lowerText)) !== null) {
+        if (!this.isNegatedAt(lowerText, m.index)) {
+          hasNonNegatedMatch = true;
+          break;
         }
       }
 
-      // Check for name/description matches
-      if (lowerCaseInput.includes(lowerActionName)) {
-        score += 0.9; // Significantly increase score for direct name match
-      } else if (lowerActionDesc && lowerCaseInput.includes(lowerActionDesc)) {
-        score += 0.5; // Increase score for description match
+      if (hasNonNegatedMatch) {
+        count++;
+        matched.push(lowerKeyword);
+      }
+    }
+
+    return count;
+  }
+
+  /**
+   * Get suggested actions based on user input and AI response.
+   * When aiResponseText is provided, the AI response must contribute at least one
+   * keyword match — this gates on the companion's intent (it has full context and
+   * trigger instructions in its system prompt).
+   * Parameter extraction is NOT done here — it's deferred to execution time to
+   * avoid wasted LLM calls on actions that won't meet the execution threshold.
+   */
+  async getSuggestedActions(
+    userId: string,
+    inputText: string,
+    aiResponseText?: string
+  ): Promise<SuggestedAction[]> {
+    const suggestedActions: SuggestedAction[] = [];
+
+    for (const action of this.getAllActions()) {
+      let score = 0;
+      const lowerActionName = action.name.toLowerCase();
+
+      // Score the input text (user message or single text from API callers)
+      const inputKeywords = this.countKeywordMatches(inputText, action);
+      if (inputKeywords > 0) {
+        score += inputKeywords * 0.4;
       }
 
-      // Add a bonus if both keywords and name/description match
-      if (
-        keywordMatchCount > 0 &&
-        (lowerCaseInput.includes(lowerActionName) ||
-          (lowerActionDesc && lowerCaseInput.includes(lowerActionDesc)))
-      ) {
-        score += 0.2; // Add a bonus for combined match
+      // If AI response is provided separately, score it and require contribution
+      if (aiResponseText !== undefined) {
+        const aiKeywords = this.countKeywordMatches(aiResponseText, action);
+        const aiNameMatch = aiResponseText
+          .toLowerCase()
+          .includes(lowerActionName);
+
+        // The AI has full conversation context + trigger keyword instructions.
+        // If it doesn't use ANY trigger keywords or action name, it didn't
+        // intend this action — skip regardless of user text score.
+        if (aiKeywords === 0 && !aiNameMatch) {
+          logger.debug(
+            `Action ${action.name}: skipped — AI response has no trigger keywords`
+          );
+          continue;
+        }
+
+        if (aiKeywords > 0) {
+          score += aiKeywords * 0.4;
+          // The AI has explicit trigger keyword instructions in its system prompt.
+          // Using any trigger keyword is a deliberate companion intent signal.
+          score += 0.1;
+        }
+        if (aiNameMatch) {
+          score += 0.9;
+        }
       }
 
-      // Only include actions with a minimum score
-      // Adjusted minimum suggestion score
+      // Name match on input text
+      if (inputText.toLowerCase().includes(lowerActionName)) {
+        score += 0.9;
+      }
+
       const minScoreThreshold = 0.4;
       if (score >= minScoreThreshold) {
-        const suggestedParameters = await this.extractParametersFromInput(
-          inputText, // Use original case input for extraction if needed
-          action,
-          userId
-        );
-
         suggestedActions.push({
           action,
-          score: Math.min(score, 1.0), // Cap score at 1.0
-          suggestedParameters,
+          score: Math.min(score, 1.0),
+          suggestedParameters: {}, // Deferred to execution time
         });
       }
 
@@ -319,13 +419,68 @@ class ActionManager {
     }
 
     logger.debug("Suggested actions:", suggestedActions);
-
-    // Sort by score (highest first)
     return suggestedActions.sort((a, b) => b.score - a.score);
   }
 
   /**
+   * Lightweight AI call to pick (or reject) an action when keyword scoring
+   * is ambiguous or produces no candidates.  Returns an action ID or null.
+   */
+  private async suggestActionWithAI(
+    userText: string,
+    aiResponseText: string,
+    userId: string
+  ): Promise<string | null> {
+    const actions = this.getAllActions();
+    if (actions.length === 0) return null;
+
+    const actionList = actions
+      .map((a, i) => `${i + 1}. ${a.name} — ${a.description}`)
+      .join("\n");
+
+    const prompt = `Given this exchange, should one of these actions be auto-triggered?
+
+User: "${userText.slice(0, 300)}"
+Assistant: "${aiResponseText.slice(0, 300)}"
+
+Available actions:
+${actionList}
+
+Reply ONLY with the action number (e.g. "1") if the conversation clearly calls for it, or "none".`;
+
+    try {
+      const response = await aiService.generateAuxiliaryResponse(
+        prompt,
+        { temperature: 0, max_tokens: 10 },
+        "You are a strict action classifier. Reply with only a single number or the word none.",
+        userId,
+        {
+          family: "auxiliary",
+          feature: "action-manager",
+          userId,
+          sourceService: "ActionManager",
+        }
+      );
+
+      const text = response.text.trim().toLowerCase();
+      if (text === "none" || text === "0") return null;
+
+      const num = parseInt(text, 10);
+      if (num >= 1 && num <= actions.length) {
+        const picked = actions[num - 1];
+        logger.info(`AI suggested action: ${picked.name}`);
+        return picked.id;
+      }
+      return null;
+    } catch (error) {
+      logger.warn("AI action suggestion failed, skipping:", error);
+      return null;
+    }
+  }
+
+  /**
    * Identify the best suggested action and execute it if confidence is high enough.
+   * Falls back to a lightweight AI call when keyword scoring is ambiguous.
    * @param userId The ID of the user performing the action.
    * @param inputText The text (e.g., AI response) to analyze for actions.
    * @param confidenceThreshold Minimum score (0-1) to auto-execute.
@@ -338,7 +493,9 @@ class ActionManager {
     inputText: string,
     sessionId?: string,
     messageId?: string,
-    confidenceThreshold: number = 0.4 // Default threshold
+    confidenceThreshold: number = 0.6,
+    aiResponseText?: string,
+    onBeforeExecute?: (actionName: string) => void
   ): Promise<{
     executed: boolean;
     actionId?: string;
@@ -352,70 +509,94 @@ class ActionManager {
     );
 
     try {
-      const suggestions = await this.getSuggestedActions(userId, inputText);
+      const suggestions = await this.getSuggestedActions(
+        userId,
+        inputText,
+        aiResponseText
+      );
       logger.debug("Suggestions:", suggestions);
 
-      if (suggestions.length > 0) {
-        const topAction = suggestions[0];
+      let actionToExecute: { action: Action; score: number } | null = null;
+
+      if (suggestions.length > 0 && suggestions[0].score >= confidenceThreshold) {
+        // Keywords are confident enough — use directly
+        actionToExecute = suggestions[0];
+      } else if (aiResponseText) {
+        // Keywords didn't produce a confident match — ask AI as fallback.
+        // Only runs when there IS an AI response (i.e. after chat, not API calls).
+        logger.info("Keyword score below threshold, trying AI action suggestion");
+        const aiPickId = await this.suggestActionWithAI(
+          inputText,
+          aiResponseText,
+          userId
+        );
+        if (aiPickId) {
+          const action = this.getAction(aiPickId);
+          if (action) {
+            actionToExecute = { action, score: 0.75 };
+          }
+        }
+      }
+
+      if (actionToExecute) {
         logger.info(
-          `Top suggestion: ${topAction.action.name} (Score: ${topAction.score.toFixed(2)})`
+          `Executing action: ${actionToExecute.action.name} (Score: ${actionToExecute.score.toFixed(2)})`
+        );
+        onBeforeExecute?.(actionToExecute.action.name);
+
+        // Extract parameters ONLY after we've committed to an action
+        const extractionText = aiResponseText
+          ? `${inputText}\n${aiResponseText}`
+          : inputText;
+        const extractedParams = await this.extractParametersFromInput(
+          extractionText,
+          actionToExecute.action,
+          userId
         );
 
-        if (topAction.score >= confidenceThreshold) {
-          logger.info(
-            `Confidence above threshold. Executing action ${topAction.action.name}.`
+        const executionParams = { ...extractedParams, userId };
+
+        try {
+          const result = await this.executeAction(
+            actionToExecute.action.id,
+            executionParams,
+            {
+              userId,
+              sessionId,
+              messageId,
+              metadata: { confidence: actionToExecute.score },
+            }
           );
 
-          // Pass userId if needed by the action itself (e.g., search memories)
-          const executionParams = { ...topAction.suggestedParameters, userId };
-
-          try {
-            const result = await this.executeAction(
-              topAction.action.id,
-              executionParams,
-              {
-                userId,
-                sessionId,
-                messageId,
-                metadata: { confidence: topAction.score },
-              }
-            );
-
-            logger.info(
-              `Action ${topAction.action.name} executed successfully.`
-            );
-
-            return {
-              executed: true,
-              actionId: topAction.action.id,
-              actionName: topAction.action.name,
-              result,
-              parameters: executionParams,
-            };
-          } catch (error) {
-            const errorMessage =
-              error instanceof Error ? error.message : String(error);
-            logger.error(
-              `Error executing ${topAction.action.name}:`,
-              errorMessage
-            );
-
-            return {
-              executed: false,
-              actionId: topAction.action.id,
-              actionName: topAction.action.name,
-              parameters: executionParams,
-              error: errorMessage,
-            };
-          }
-        } else {
           logger.info(
-            `Top action confidence ${topAction.score.toFixed(2)} below threshold.`
+            `Action ${actionToExecute.action.name} executed successfully.`
           );
-          return { executed: false };
+
+          return {
+            executed: true,
+            actionId: actionToExecute.action.id,
+            actionName: actionToExecute.action.name,
+            result,
+            parameters: executionParams,
+          };
+        } catch (error) {
+          const errorMessage =
+            error instanceof Error ? error.message : String(error);
+          logger.error(
+            `Error executing ${actionToExecute.action.name}:`,
+            errorMessage
+          );
+
+          return {
+            executed: false,
+            actionId: actionToExecute.action.id,
+            actionName: actionToExecute.action.name,
+            parameters: executionParams,
+            error: errorMessage,
+          };
         }
       } else {
-        logger.info("No actions suggested.");
+        logger.info("No action selected (keywords + AI).");
         return { executed: false };
       }
     } catch (error) {
@@ -479,7 +660,9 @@ class ActionManager {
           parameters["title"] = lines[0].trim();
         } else {
           // Default title if no clear title is found
-          parameters["title"] = "Note from " + new Date().toLocaleString();
+          const noteTz = userId ? await userStateService.getUserTimezone(userId) : "UTC";
+          parameters["title"] =
+            "Note from " + new Date().toLocaleString("en-US", { timeZone: noteTz });
         }
       }
 
@@ -549,14 +732,34 @@ class ActionManager {
     userId: string
   ): Promise<Record<string, any>> {
     try {
+      // Filter out context-injected parameters that won't appear in conversation text.
+      // These are supplied at execution time by executeAction / executeTopSuggestedAction.
+      const CONTEXT_PARAMS = new Set(["userId", "sessionId", "messageId"]);
+      const extractableParams = action.parameters.filter(
+        (p) => !CONTEXT_PARAMS.has(p.name)
+      );
+
+      if (extractableParams.length === 0) return {};
+
       // Create a description of parameters for the AI
-      const paramDescriptions = action.parameters
+      const paramDescriptions = extractableParams
         .map((param) => {
           return `${param.name} (${param.type}${param.required ? ", required" : ""}): ${param.description}`;
         })
         .join("\n");
 
-      // Build prompt for the AI
+      // Build prompt — add domain-specific guidance for image generation
+      const isImageAction = action.id === "generate-image";
+      const imageGuidance = isImageAction
+        ? `
+IMPORTANT: For the "prompt" parameter, do NOT just copy the user's words verbatim.
+Craft a detailed Stable Diffusion SDXL prompt that will produce a high-quality realistic image.
+Include: subject description, setting/environment, lighting (golden hour, soft light, dramatic, etc.),
+camera angle/lens (wide angle, close-up, 85mm portrait, etc.), mood/atmosphere, and quality tags
+(high detail, sharp focus, professional photography, 8k, raw photo).
+Keep it under 200 words. Write it as comma-separated descriptive phrases, not sentences.`
+        : "";
+
       const prompt = `
 Your task is to extract parameters for the "${action.name}" action from the following text.
 Extract ONLY the parameters needed for this action.
@@ -565,6 +768,7 @@ Action description: ${action.description}
 
 Parameters that need to be extracted:
 ${paramDescriptions}
+${imageGuidance}
 
 Text to extract parameters from:
 """
@@ -577,7 +781,7 @@ Return the extracted parameters in the following JSON format:
   "paramName2": "value2"
 }
 
-If you can't extract a required parameter, provide a reasonable default based on the text or leave it empty.
+For required parameters you MUST provide a value — infer from context if not stated explicitly.
 Only include parameters that are mentioned in the parameter list above.
 `;
 
@@ -589,7 +793,13 @@ Only include parameters that are mentioned in the parameter list above.
           max_tokens: 500,
         },
         "You are a helpful assistant specializing in parameter extraction for actions.",
-        userId
+        userId,
+        {
+          family: "auxiliary",
+          feature: "action-manager",
+          userId,
+          sourceService: "ActionManager",
+        }
       );
 
       // Extract JSON from the response
@@ -605,7 +815,7 @@ Only include parameters that are mentioned in the parameter list above.
         // Validate and type convert parameters
         const finalParams: Record<string, any> = {};
 
-        for (const param of action.parameters) {
+        for (const param of extractableParams) {
           if (extractedParams[param.name] !== undefined) {
             let value = extractedParams[param.name];
 
@@ -715,6 +925,279 @@ Only include parameters that are mentioned in the parameter list above.
     //     }
     //   },
     // });
+
+    // Generate Image action
+    this.registerAction({
+      id: "generate-image",
+      name: "Generate Image",
+      description:
+        "Create an image based on a description. Use when the user asks for a picture, or when sharing a visual would enhance the conversation.",
+      category: "Creative",
+      keywords: [
+        "draw",
+        "create image",
+        "generate image",
+        "generate picture",
+        "make image",
+        "make picture",
+        "show me an image",
+        "show me a picture",
+        "visualize",
+        "illustration",
+        "photo of",
+        "sketch of",
+        "paint a",
+        "render an image",
+      ],
+      parameters: [
+        {
+          name: "prompt",
+          description:
+            "Detailed description of the image to generate. Be descriptive about style, composition, and mood.",
+          type: "string",
+          required: true,
+        },
+        {
+          name: "style",
+          description:
+            "Art style (e.g., photorealistic, artistic, cartoon, anime, oil painting)",
+          type: "string",
+          required: false,
+        },
+      ],
+      execute: async (params) => {
+        const { prompt, style } = params;
+        if (!prompt || typeof prompt !== "string") {
+          throw new Error("Image prompt is required.");
+        }
+        try {
+          const { imageGenerationService } = await import(
+            "./image-generation.service"
+          );
+          if (!imageGenerationService.isAvailable()) {
+            throw new Error(
+              "Image generation is not available. Please configure IMAGE_GEN_API_URL/FORGE_API_URL or IMAGE_GEN_PROVIDER in your environment."
+            );
+          }
+          const attachment = await imageGenerationService.generateImage(prompt, {
+            style,
+          });
+          return {
+            success: true,
+            message: `Image generated successfully.`,
+            attachment,
+          };
+        } catch (error) {
+          const errorMessage =
+            error instanceof Error ? error.message : "Unknown error";
+          throw new Error(`Failed to generate image: ${errorMessage}`);
+        }
+      },
+    });
+
+    // Generate Journal Entry action
+    this.registerAction({
+      id: "generate-journal-entry",
+      name: "Generate Journal Entry",
+      description:
+        "Write a journal entry from your perspective reflecting on the current conversation. Use specifically when the user asks you to write/create a journal entry or diary entry about the conversation.",
+      category: "Journal",
+      keywords: [
+        "journal entry",
+        "diary entry",
+        "write a journal",
+        "create a journal",
+        "write journal",
+        "write a diary",
+        "diary",
+      ],
+      parameters: [
+        {
+          name: "sessionId",
+          description: "Current chat session ID",
+          type: "string",
+          required: true,
+        },
+        {
+          name: "title",
+          description: "Optional title for the entry",
+          type: "string",
+          required: false,
+        },
+      ],
+      execute: async (params) => {
+        const { artifactService } = await import("./artifact.service");
+        const { default: Message } = await import("../models/message.model");
+        const messages = await Message.find({
+          sessionId: params.sessionId,
+          isDeleted: { $ne: true },
+        })
+          .sort({ timestamp: -1 })
+          .limit(15)
+          .lean();
+        const artifact = await artifactService.generateJournalEntry(
+          params.userId,
+          params.sessionId,
+          messages.reverse(),
+          { title: params.title }
+        );
+        return {
+          success: true,
+          message: `Journal entry "${artifact.title}" created.`,
+          artifactId: artifact._id,
+        };
+      },
+    });
+
+    // Save Artifact action — for notes, code, documents, and other user-requested storage
+    this.registerAction({
+      id: "save-artifact",
+      name: "Save Artifact",
+      description:
+        "Save something the user wants to store: a note, code snippet, document, or other content. Use when the user asks to save, store, note down, or document specific content — not a journal reflection. Supports types: note, code_snippet, document, journal_entry.",
+      category: "Journal",
+      keywords: [
+        "save this",
+        "note this down",
+        "write this down",
+        "store this",
+        "save note",
+        "save code",
+        "save document",
+        "remember this",
+        "keep this",
+        "document this",
+        "save this thought",
+        "write this down",
+        "note down",
+        "add note",
+        "create note",
+        "save snippet",
+        "code snippet",
+      ],
+      parameters: [
+        {
+          name: "sessionId",
+          description: "Current chat session ID",
+          type: "string",
+          required: true,
+        },
+        {
+          name: "type",
+          description:
+            "Type of artifact: note, code_snippet, document, journal_entry. Default: note",
+          type: "string",
+          required: false,
+        },
+        {
+          name: "title",
+          description: "Title for the saved item",
+          type: "string",
+          required: true,
+        },
+        {
+          name: "content",
+          description: "The content to save",
+          type: "string",
+          required: true,
+        },
+        {
+          name: "tags",
+          description: "Comma-separated tags (optional)",
+          type: "string",
+          required: false,
+        },
+      ],
+      execute: async (params) => {
+        const { artifactService } = await import("./artifact.service");
+        const { ArtifactType } = await import("../models/artifact.model");
+
+        const validTypes = ["note", "code_snippet", "document", "journal_entry", "reflection"];
+        const rawType = (params.type || "note").toLowerCase().replace(/[\s-]/g, "_");
+        const type = validTypes.includes(rawType) ? rawType : ArtifactType.NOTE;
+
+        const tags = params.tags
+          ? params.tags.split(",").map((t: string) => t.trim()).filter(Boolean)
+          : [];
+
+        const artifact = await artifactService.saveArtifactFromConversation(
+          params.userId,
+          params.sessionId,
+          type as any,
+          params.title,
+          params.content,
+          tags
+        );
+
+        const typeLabel: Record<string, string> = {
+          note: "Note",
+          code_snippet: "Code snippet",
+          document: "Document",
+          journal_entry: "Journal entry",
+          reflection: "Reflection",
+        };
+
+        return {
+          success: true,
+          message: `${typeLabel[type] || "Item"} "${artifact.title}" saved.`,
+          artifactId: artifact._id,
+        };
+      },
+    });
+
+    // Introspect Memory action — the companion deliberately searches its own
+    // memory (journals, people, places, concepts, time) to answer a focused
+    // question. Reuses the existing action/keyword pipeline so the AI can
+    // "demand" introspection in-band.
+    this.registerAction({
+      id: "introspect-memory",
+      name: "Introspect Memory",
+      description:
+        "Run a focused search across your own memory — journals, people, places, concepts, and past conversations — to recall what you actually know about a specific question. Use when you want to deliberately remember or check what you know about the person, a topic, or an event before responding.",
+      category: "Memory",
+      keywords: [
+        "let me think about",
+        "let me recall",
+        "search my memory",
+        "what do i know about",
+        "what do i remember about",
+        "let me remember",
+        "think back",
+        "recall what",
+        "introspect",
+        "reflect on what i know",
+      ],
+      parameters: [
+        {
+          name: "purpose",
+          description:
+            "The focused question to investigate (e.g. 'how the user feels about their father', 'what happened with the job change').",
+          type: "string",
+          required: true,
+        },
+      ],
+      execute: async (params) => {
+        const { introspectionService } = await import(
+          "./introspection.service"
+        );
+        const result = await introspectionService.run(
+          params.userId,
+          {
+            purpose: params.purpose,
+            trigger: "ai",
+            sessionId: params.sessionId,
+          }
+        );
+        return {
+          success: true,
+          message: result.summary,
+          summary: result.summary,
+          keyFindings: result.keyFindings,
+          confidence: result.confidence,
+          recordId: result.recordId,
+        };
+      },
+    });
   }
 
   /**
@@ -730,8 +1213,10 @@ Only include parameters that are mentioned in the parameter list above.
     userId: string,
     sessionId: string,
     messageId: string,
-    messageText: string,
-    confidenceThreshold: number = 0.6
+    userText: string,
+    aiResponseText: string,
+    confidenceThreshold: number = 0.6,
+    onBeforeExecute?: (actionName: string) => void
   ): Promise<{
     executed: boolean;
     actionId?: string;
@@ -742,13 +1227,14 @@ Only include parameters that are mentioned in the parameter list above.
     try {
       logger.info(`Checking for actions in message ${messageId}`);
 
-      // Execute top suggested action if confidence is high enough
       return await this.executeTopSuggestedAction(
         userId,
-        messageText,
+        userText,
         sessionId,
         messageId,
-        confidenceThreshold
+        confidenceThreshold,
+        aiResponseText,
+        onBeforeExecute
       );
     } catch (error) {
       logger.error(`Error checking for actions: ${error}`);

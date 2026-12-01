@@ -61,9 +61,8 @@ const MemorySchema = new Schema<IMemory>(
     },
     type: {
       type: String,
-      enum: Object.values(MemoryType),
       required: true,
-      index: true,
+      enum: Object.values(MemoryType),
     },
     source: {
       type: String,
@@ -72,10 +71,10 @@ const MemorySchema = new Schema<IMemory>(
     createdAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
     expiresAt: {
       type: Date,
+      index: true,
     },
     metadata: {
       type: Schema.Types.Mixed,
@@ -84,19 +83,17 @@ const MemorySchema = new Schema<IMemory>(
     embedding: [Number],
     importance: {
       type: Number,
+      min: 1,
+      max: 10,
       default: 5,
-      index: true,
     },
     category: {
       type: String,
       enum: Object.values(MemoryCategory),
       default: MemoryCategory.FACT,
-      index: true,
     },
     relatedMemories: [String],
-    lastAccessed: {
-      type: Date,
-    },
+    lastAccessed: Date,
     accessCount: {
       type: Number,
       default: 0,
@@ -112,16 +109,14 @@ const MemorySchema = new Schema<IMemory>(
   }
 );
 
-// Create compound indexes for common query patterns
-MemorySchema.index({ userId: 1, category: 1 });
-MemorySchema.index({ userId: 1, type: 1 });
+// Create indexes for efficient querying
 MemorySchema.index({ userId: 1, importance: -1 });
-MemorySchema.index({ userId: 1, createdAt: -1 });
-MemorySchema.index({ userId: 1, lastAccessed: -1 });
-MemorySchema.index({ userId: 1, isDeleted: 1 });
+MemorySchema.index({ userId: 1, type: 1 });
+MemorySchema.index({ userId: 1, category: 1 });
+MemorySchema.index({ userId: 1, expiresAt: 1 });
 
-// Add text index for text search capabilities
-MemorySchema.index({ text: "text" });
+// TTL index: automatically delete documents when expiresAt is reached
+MemorySchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 // Create the model
 export const Memory = mongoose.model<IMemory>("Memory", MemorySchema);

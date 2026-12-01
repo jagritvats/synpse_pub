@@ -1,11 +1,26 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useAuth } from '@/context/auth-context';
 import { RegisterForm } from '@/components/auth/register-form';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 
 export default function RegisterPage() {
+  const { isAuthenticated, isApproved, isEmailVerified, isLoading } = useAuth();
+  const router = useRouter();
+
+  useEffect(() => {
+    if (isLoading) return;
+    if (!isAuthenticated) return;
+    if (!isEmailVerified) { router.replace('/verify'); return; }
+    if (!isApproved) { router.replace('/pending-approval'); return; }
+    router.replace('/chat');
+  }, [isLoading, isAuthenticated, isApproved, isEmailVerified, router]);
+
+  if (isLoading || isAuthenticated) return null;
+
   return (
     <div className="flex items-center justify-center min-h-screen bg-gray-100">
       <Card className="w-full max-w-md">

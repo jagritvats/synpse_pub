@@ -1,6 +1,18 @@
 import mongoose, { Document, Schema } from "mongoose"; /**
  * Interface representing a chat message document in MongoDB
  */
+export interface IMessageAttachment {
+  id: string;
+  type: "image";
+  url: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  thumbnailUrl?: string;
+  source: "user_upload" | "ai_generated";
+  generationPrompt?: string;
+}
+
 export interface IMessage extends Document {
   _id: string;
   userId: string;
@@ -9,6 +21,7 @@ export interface IMessage extends Document {
   content: string;
   timestamp: Date;
   metadata?: Record<string, any>;
+  attachments?: IMessageAttachment[];
   executedActions?: {
     actionId: string;
     success: boolean;
@@ -24,6 +37,7 @@ export interface IMessage extends Document {
   parentMessageId?: string;
   referencedMemories?: string[];
   isDeleted?: boolean;
+  folderId?: string | null;
 }
 
 /**
@@ -64,6 +78,19 @@ const MessageSchema = new Schema<IMessage>(
       type: Schema.Types.Mixed,
       default: {},
     },
+    attachments: [
+      {
+        id: String,
+        type: { type: String, enum: ["image"], default: "image" },
+        url: String,
+        mimeType: String,
+        width: Number,
+        height: Number,
+        thumbnailUrl: String,
+        source: { type: String, enum: ["user_upload", "ai_generated"] },
+        generationPrompt: String,
+      },
+    ],
     executedActions: [
       {
         actionId: String,
@@ -93,6 +120,11 @@ const MessageSchema = new Schema<IMessage>(
       default: false,
       index: true,
     },
+    folderId: {
+      type: String,
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: true,
@@ -100,10 +132,10 @@ const MessageSchema = new Schema<IMessage>(
   }
 );
 
-// Create compound indexes for common query patterns
-MessageSchema.index({ sessionId: 1, timestamp: -1 }); // For retrieving session history sorted by time
-MessageSchema.index({ userId: 1, timestamp: -1 }); // For retrieving user's messages across all sessions
-MessageSchema.index({ sessionId: 1, isDeleted: 1 }); // For filtering non-deleted messages in a session
+// Create indexes for efficient querying
+MessageSchema.index({ userId: 1, timestamp: -1 });
+MessageSchema.index({ sessionId: 1, timestamp: 1 });
+MessageSchema.index({ isContextSummary: 1 });
 
 // Create the model
 export const Message = mongoose.model<IMessage>("Message", MessageSchema);

@@ -61,7 +61,7 @@ export default function Dashboard() {
         <div className="max-w-7xl mx-auto flex items-center justify-between">
           <div className="flex items-center space-x-4">
             <Brain className="h-8 w-8 text-yellow-400" />
-            <span className="text-2xl font-bold">Serendipity</span>
+            <span className="text-2xl font-bold">Synpse</span>
           </div>
           <div className="flex items-center space-x-4">
             <Button variant="outline" size="icon">
@@ -378,7 +378,7 @@ export default function Dashboard() {
 
       <footer className="bg-black text-white p-4 mt-8">
         <div className="max-w-7xl mx-auto flex justify-between items-center">
-          <p className="text-sm">© 2023 Serendipity. All your data are belong to us.</p>
+          <p className="text-sm">© 2026 Serendipity. All your data are belong to us.</p>
           <div className="flex space-x-4">
             <a href="#" className="text-sm hover:text-yellow-400">Privacy (LOL)</a>
             <a href="#" className="text-sm hover:text-yellow-400">Terms (of Chaos)</a>

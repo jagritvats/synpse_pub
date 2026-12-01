@@ -1,15 +1,20 @@
 import express, { Request, Response } from "express";
 import { summaryService } from "../../services/summary.service";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+import {
+  authMiddleware,
+  requireAdmin,
+} from "../../middlewares/auth.middleware";
 
 const router = express.Router();
+
+router.use(authMiddleware, requireAdmin);
 
 /**
  * @route GET /api/dev/summary/status
  * @desc Get current status of summary service
  * @access Private (dev)
  */
-router.get("/status", authMiddleware, async (req: Request, res: Response) => {
+router.get("/status", async (req: Request, res: Response) => {
   try {
     const enabled = summaryService.isEnabled();
     const cacheInfo = {
@@ -39,7 +44,7 @@ router.get("/status", authMiddleware, async (req: Request, res: Response) => {
  * @desc Enable or disable the summary service
  * @access Private (dev)
  */
-router.post("/toggle", authMiddleware, async (req: Request, res: Response) => {
+router.post("/toggle", async (req: Request, res: Response) => {
   try {
     const { enabled } = req.body;
 
@@ -73,7 +78,6 @@ router.post("/toggle", authMiddleware, async (req: Request, res: Response) => {
  */
 router.post(
   "/generate",
-  authMiddleware,
   async (req: Request, res: Response) => {
     try {
       const { userId, sessionId } = req.body;
@@ -116,7 +120,6 @@ router.post(
  */
 router.get(
   "/:userId/:sessionId",
-  authMiddleware,
   async (req: Request, res: Response) => {
     try {
       const { userId, sessionId } = req.params;

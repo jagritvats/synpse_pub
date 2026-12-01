@@ -1,21 +1,46 @@
-import Link from "next/link"
+'use client';
+
+import { useAuth } from "@/context/auth-context"
 import { VerifyForm } from "@/components/auth/verify-form"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { useRouter } from "next/navigation"
+import { useEffect } from "react"
 
 export default function VerifyPage() {
+  const { user, isAuthenticated, isEmailVerified, isApproved, isLoading } = useAuth()
+  const router = useRouter()
+
+  useEffect(() => {
+    if (!isLoading && !isAuthenticated) {
+      router.replace('/login')
+      return
+    }
+    if (!isLoading && isAuthenticated && isEmailVerified) {
+      if (isApproved) {
+        router.replace(!user?.onboardingComplete ? '/onboarding' : '/chat')
+      } else {
+        router.replace('/pending-approval')
+      }
+    }
+  }, [isLoading, isAuthenticated, isEmailVerified, isApproved, user, router])
+
+  if (isLoading || !isAuthenticated || isEmailVerified) {
+    return null
+  }
+
   return (
-    <div className="flex min-h-screen flex-col">
-      <div className="flex min-h-screen flex-col items-center justify-center px-4 py-12">
-        <Link href="/" className="mb-8 flex items-center">
-          <span className="text-2xl font-bold">Synapse</span>
-        </Link>
-        <div className="w-full max-w-md space-y-8">
-          <div className="text-center">
-            <h1 className="text-2xl font-bold tracking-tight">Verify your email</h1>
-            <p className="mt-2 text-sm text-gray-500">We've sent a verification code to your email</p>
-          </div>
+    <div className="flex items-center justify-center min-h-screen bg-gray-100">
+      <Card className="w-full max-w-md">
+        <CardHeader className="text-center">
+          <CardTitle className="text-2xl font-bold">Verify your email</CardTitle>
+          <CardDescription>
+            We&apos;ve sent a verification code to <strong>{user?.email}</strong>. Enter it below or click the link in the email.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
           <VerifyForm />
-        </div>
-      </div>
+        </CardContent>
+      </Card>
     </div>
   )
 }

@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from "uuid";
 import { aiService } from "./ai.service";
 import { memoryService, MemorySearchResult } from "./memory.service";
 import { modelEnum } from "../constants/models";
+import { SUMMARY_SYSTEM_PROMPT } from "../constants/prompts";
 import UserSummary, { IUserSummary } from "../models/summary.model";
 
 /**
@@ -200,119 +201,6 @@ class SummaryService {
   }
 
   /**
-   * Process summary generation - core implementation that does the actual work
-   * Made public to be called directly from the Kafka consumer
-   */
-  async processSummaryGeneration(
-    userId: string,
-    sessionId: string,
-    query?: string
-  ): Promise<string> {
-    const cacheKey = this.getCacheKey(userId, sessionId);
-
-    try {
-      this.logger.info(
-        `Generating summary for user ${userId}, session ${sessionId}`
-      );
-
-      // Get relevant memories for the user/session
-      const memoryLimit = 50;
-      const relevantMemories = await memoryService.getRelevantMemories(
-        userId,
-        query ||
-          "user profile personality traits interests recent interactions",
-        memoryLimit,
-        {
-          includeDeleted: false,
-          // Using session ID as a query filter, not as a property name
-          // This will be handled inside the getRelevantMemories method logic
-          metadata: { sessionId },
-        }
-      );
-
-      if (!relevantMemories || relevantMemories.length === 0) {
-        const emptySummary =
-          "Not enough information available about this user yet.";
-        this.updateSummaryCache(userId, sessionId, emptySummary, 0);
-        return emptySummary;
-      }
-
-      const memoryLines = relevantMemories.map((item: MemorySearchResult) => {
-        const memoryText = item?.memory?.text;
-        const score = item?.score;
-        return `- ${memoryText.trim()} (Relevance: ${score ? Math.round(score * 100) : "N/A"}%)`;
-      });
-
-      // Generate an AI summary of the memories
-      const summaryPrompt = `
-        I need a comprehensive yet concise user profile summary based on the following memories and information.
-        Generate a summary that captures who this person is, their interests, behaviors, patterns, and relevant 
-        background information.
-        
-        MEMORIES:
-        ${memoryLines.join("\n")}
-        
-        Format your response as a concise paragraph (200-300 words) that clearly outlines:
-        1. Key personal characteristics and traits
-        2. Interests and preferences 
-        3. Goals or aspirations (if mentioned, or implied)
-        4. Relevant background or history
-        
-        USER SUMMARY:`;
-
-      const summaryResponse = await aiService.generateAuxiliaryResponse(
-        summaryPrompt,
-        {
-          model: modelEnum.gemma3o4b,
-          max_tokens: 350,
-          temperature: 0.4,
-        },
-        "You are an expert psychologist and profile writer.",
-        userId
-      );
-
-      const generatedSummary = summaryResponse.text.trim();
-
-      if (
-        !generatedSummary ||
-        generatedSummary === "[Error generating auxiliary response]"
-      ) {
-        this.logger.error(
-          `Failed to generate summary for user ${userId}, session ${sessionId}`
-        );
-        return "Error generating user summary.";
-      }
-
-      // Store in database and update cache
-      await this.storeSummaryRecord(
-        userId,
-        sessionId,
-        generatedSummary,
-        memoryLines.length,
-        { generationMethod: "ai" }
-      );
-
-      this.updateSummaryCache(
-        userId,
-        sessionId,
-        generatedSummary,
-        memoryLines.length
-      );
-
-      this.logger.info(
-        `Successfully generated summary for user ${userId}, session ${sessionId}`
-      );
-      return generatedSummary;
-    } catch (error) {
-      this.logger.error(`Error generating summary: ${error}`);
-      return "Error generating user summary.";
-    } finally {
-      // Always remove from processing set in finally block
-      this.sessionsBeingProcessed.delete(cacheKey);
-    }
-  }
-
-  /**
    * Generate summary and perform caching
    * This can be called synchronously (first time) or asynchronously (subsequent times)
    */
@@ -321,81 +209,84 @@ class SummaryService {
     sessionId: string,
     synchronous: boolean = false
   ): Promise<string> {
-    if (!this.enabled) {
-      return "Summary service is disabled.";
-    }
-
     const cacheKey = this.getCacheKey(userId, sessionId);
 
-    // Check if this session is being processed already
-    if (this.sessionsBeingProcessed.has(cacheKey)) {
-      this.logger.debug(
-        `Summary generation already in progress for session ${sessionId}, returning placeholder`
-      );
-      return "Summary being generated...";
+    // Check if this is a global session and determine if it's the first time
+    if (sessionId === "global" || sessionId.startsWith("global-")) {
+      // For global sessions, always check if we have a record first
+      const dbSummary = await this.getRecentSummaryRecord(userId, sessionId);
+      if (dbSummary) {
+        // We have an existing summary, update cache and return it
+        this.updateSummaryCache(
+          userId,
+          sessionId,
+          dbSummary.summary,
+          dbSummary.memoryCount
+        );
+        return dbSummary.summary;
+      } else if (!synchronous) {
+        // No existing summary but async requested - start generation in background
+        this.logger.info(
+          `Starting async summary generation for global session ${sessionId}`
+        );
+
+        // Mark as processing and start async
+        this.sessionsBeingProcessed.add(cacheKey);
+
+        // Start async processing
+        this.processSummaryGeneration(userId, sessionId)
+          .then(() => {
+            this.sessionsBeingProcessed.delete(cacheKey);
+          })
+          .catch((error) => {
+            this.logger.error(`Error in async summary generation: ${error}`);
+            this.sessionsBeingProcessed.delete(cacheKey);
+          });
+
+        return "Summary being generated...";
+      }
+
+      // First time for global session and synchronous requested - generate now
+      return await this.processSummaryGeneration(userId, sessionId);
     }
 
-    // Check the cache first
+    // First check if there's a cached summary
     const cachedSummary = this.sessionSummaryCache.get(cacheKey);
     if (cachedSummary && !this.shouldGenerateNewSummary(userId, sessionId)) {
       this.logger.info(
-        `Using cached summary for session ${sessionId} from ${cachedSummary.lastSummaryTime}`
+        `Using cached summary for user ${userId}, session ${sessionId} from ${cachedSummary.lastSummaryTime.toISOString()}`
       );
       return cachedSummary.summary;
     }
 
-    // Check if we should use Kafka for async processing
-    const useKafka = process.env.ENABLE_KAFKA !== "false" && !synchronous;
+    // If another process is already generating a summary for this session, wait for it
+    if (this.sessionsBeingProcessed.has(cacheKey)) {
+      this.logger.info(
+        `Summary generation already in progress for user ${userId}, session ${sessionId}`
+      );
 
-    if (useKafka) {
-      try {
-        // Import dynamically to avoid circular dependencies
-        const {
-          messageProducerService,
-        } = require("./kafka/message-producer.service");
-
-        // Queue the summary generation
-        const requestId = await messageProducerService.queueSummarization(
-          userId,
-          sessionId,
-          false,
-          "recent interactions and user traits",
-          { requiresResponse: false }
-        );
-
-        this.logger.info(
-          `Queued summary generation via Kafka with request ID ${requestId}`
-        );
-
-        // Mark as being processed to prevent duplicates
-        this.sessionsBeingProcessed.add(cacheKey);
-
-        // For global sessions, check if we have a DB record first
-        if (sessionId === "global" || sessionId.startsWith("global-")) {
-          const dbSummary = await this.getRecentSummaryRecord(
+      // If synchronous mode, wait for a brief period and check cache again
+      if (synchronous) {
+        // Try to get from DB instead in synchronous mode if not in cache
+        const dbRecord = await this.getRecentSummaryRecord(userId, sessionId);
+        if (dbRecord) {
+          this.updateSummaryCache(
             userId,
-            sessionId
+            sessionId,
+            dbRecord.summary,
+            dbRecord.memoryCount
           );
-          if (dbSummary) {
-            // We have an existing summary, update cache and return it
-            this.updateSummaryCache(
-              userId,
-              sessionId,
-              dbSummary.summary,
-              dbSummary.memoryCount
-            );
-            return dbSummary.summary;
-          }
+          return dbRecord.summary;
         }
 
-        return "Summary being generated...";
-      } catch (error) {
-        this.logger.error(
-          `Error queueing summary generation via Kafka: ${error}`
-        );
-        this.logger.info(`Falling back to direct processing`);
-        // Fall through to synchronous processing
+        // If not in DB, return empty or placeholder
+        return "No summary available yet.";
       }
+
+      // In async mode, just return the current cached summary or a placeholder
+      return cachedSummary
+        ? cachedSummary.summary
+        : "Summary being generated...";
     }
 
     // Check the database for a recent summary if not in cache
@@ -452,6 +343,190 @@ class SummaryService {
   }
 
   /**
+   * Core summary generation logic
+   */
+  private async processSummaryGeneration(
+    userId: string,
+    sessionId: string
+  ): Promise<string> {
+    try {
+      this.logger.info(
+        `Generating summary for user ${userId}, session ${sessionId}`
+      );
+
+      // Get relevant memories for the user/session
+      const memoryLimit = 50;
+      const relevantMemories = await memoryService.getRelevantMemories(
+        userId,
+        "user profile personality traits interests recent interactions",
+        memoryLimit,
+        {
+          includeDeleted: false,
+          // querySessionId: sessionId, // TODO: re-add when type supports it
+        }
+      );
+
+      if (!relevantMemories || relevantMemories.length === 0) {
+        const emptySummary =
+          "Not enough information available about this user yet.";
+        this.updateSummaryCache(userId, sessionId, emptySummary, 0);
+        return emptySummary;
+      }
+
+      const memoryLines = relevantMemories.map((item: MemorySearchResult) => {
+        const memoryText = item?.memory?.text;
+        const score = item?.score;
+        return `- ${memoryText.trim()} (Relevance: ${score ? Math.round(score * 100) : "N/A"}%)`;
+      });
+
+      // Generate an AI summary of the memories
+      const summaryPrompt = `
+        I need a comprehensive yet concise user profile summary based on the following memories and information.
+        Generate a summary that captures who this person is, their interests, behaviors, patterns, and relevant 
+        background information.
+        
+        MEMORIES:
+        ${memoryLines.join("\n")}
+        
+        Format your response as a concise paragraph (200-300 words) that clearly outlines:
+        1. Key personal characteristics and traits
+        2. Interests and preferences 
+        3. Goals or aspirations (if mentioned, or implied)
+        4. Relevant background or history
+        
+        USER SUMMARY:`;
+
+      const summaryResponse = await aiService.generateAuxiliaryResponse(
+        summaryPrompt,
+        {
+          model: modelEnum.gemma3o4b,
+          max_tokens: 350,
+          temperature: 0.55,
+        },
+        SUMMARY_SYSTEM_PROMPT,
+        userId,
+        {
+          family: "auxiliary",
+          feature: "summary",
+          userId,
+          sessionId,
+          sourceService: "SummaryService",
+        }
+      );
+
+      const generatedSummary = summaryResponse.text.trim();
+
+      if (
+        !generatedSummary ||
+        generatedSummary === "[Error generating auxiliary response]"
+      ) {
+        this.logger.error(
+          `Failed to generate summary for user ${userId}, session ${sessionId}`
+        );
+        return "Error generating user summary.";
+      }
+
+      // Store in database and update cache
+      await this.storeSummaryRecord(
+        userId,
+        sessionId,
+        generatedSummary,
+        memoryLines.length,
+        { generationMethod: "ai" }
+      );
+
+      this.updateSummaryCache(
+        userId,
+        sessionId,
+        generatedSummary,
+        memoryLines.length
+      );
+
+      this.logger.info(
+        `Successfully generated summary for user ${userId}, session ${sessionId}`
+      );
+      return generatedSummary;
+    } catch (error) {
+      this.logger.error(`Error generating summary: ${error}`);
+      return "Error generating user summary.";
+    }
+  }
+
+  /**
+   * Get or generate a summary of the user's chat activity over the last ~24h,
+   * cached per local day (synthetic sessionId `daily-chat:<dateKey>`). Returns
+   * null when there was no chat to summarize. Gives journal generation a sense
+   * of "what happened today" without re-summarizing on every call.
+   */
+  async getOrGenerateDailyChatSummary(
+    userId: string,
+    dateKey: string
+  ): Promise<string | null> {
+    const sessionId = `daily-chat:${dateKey}`;
+
+    // Served from today's cached record if present (valid for the whole day).
+    const cached = await this.getRecentSummaryRecord(userId, sessionId, 24 * 60);
+    if (cached) return cached.summary;
+
+    try {
+      const { default: Message } = await import("../models/message.model");
+      const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const messages = await Message.find({
+        userId,
+        timestamp: { $gte: since },
+        isDeleted: { $ne: true },
+        role: { $in: ["user", "assistant"] },
+      })
+        .sort({ timestamp: 1 })
+        .limit(80)
+        .select("role content")
+        .lean();
+
+      if (!messages || messages.length === 0) return null;
+
+      // Build a bounded transcript (cap to keep token cost predictable).
+      let transcript = "";
+      for (const m of messages as Array<{ role: string; content: string }>) {
+        const who = m.role === "user" ? "User" : "Companion";
+        const line = `${who}: ${(m.content || "").trim()}\n`;
+        if (transcript.length + line.length > 6000) break;
+        transcript += line;
+      }
+      if (!transcript.trim()) return null;
+
+      const prompt = `Summarize the following conversation from the user's day into a short, factual paragraph (60-120 words). Capture what the user did, felt, decided, or was preoccupied with — the threads worth remembering. No greeting, no preamble.\n\nConversation:\n${transcript}\n\nSummary:`;
+
+      const { text } = await aiService.generateAuxiliaryResponse(
+        prompt,
+        { max_tokens: 220, temperature: 0.4 },
+        "You write concise, factual summaries of a day's conversation. One short paragraph. No preamble.",
+        userId,
+        {
+          family: "auxiliary",
+          feature: "daily-chat-summary",
+          userId,
+          sessionId,
+          sourceService: "SummaryService",
+        }
+      );
+
+      const summary = (text || "").trim();
+      if (!summary || summary === "[Error generating auxiliary response]") {
+        return null;
+      }
+
+      await this.storeSummaryRecord(userId, sessionId, summary, messages.length, {
+        type: "daily_chat",
+        dateKey,
+      });
+      return summary;
+    } catch (error) {
+      this.logger.warn(`Daily chat summary failed for ${userId}: ${error}`);
+      return null;
+    }
+  }
+
+  /**
    * Enable or disable the summary service
    */
   setEnabled(enabled: boolean): void {
@@ -464,52 +539,6 @@ class SummaryService {
    */
   isEnabled(): boolean {
     return this.enabled;
-  }
-
-  /**
-   * Gets memories most relevant to the current session conversation
-   */
-  async getSessionMemories(
-    userId: string,
-    sessionId: string,
-    query?: string,
-    limit: number = 5
-  ): Promise<Array<Record<string, any>>> {
-    if (!this.enabled) {
-      this.logger.debug(
-        "Summary service is disabled, skipping memory retrieval"
-      );
-      return [];
-    }
-
-    this.logger.info(
-      `Getting session memories for user ${userId}, session ${sessionId}`
-    );
-
-    try {
-      const relevantMemories = await memoryService.getRelevantMemories(
-        userId,
-        query || "Recent session conversation",
-        limit,
-        {
-          // Using sessionId as part of the filter parameters
-          // NOT as metadata which is unsupported
-          activeActivityId: sessionId,
-          filterByActivity: false, // We're not filtering by activity, using other means
-          includeDeleted: false,
-        }
-      );
-
-      this.logger.info(
-        `Found ${relevantMemories.length} memories for session ${sessionId}`
-      );
-      return relevantMemories;
-    } catch (error) {
-      this.logger.error(
-        `Error getting session memories for ${sessionId}: ${error}`
-      );
-      return [];
-    }
   }
 }
 

@@ -33,10 +33,10 @@ export function AITimeline() {
     async function fetchTimeline() {
       setIsLoading(true)
       try {
-        const fetchedEvents = await fetchTimelineEvents(100)
+        const result = await fetchTimelineEvents(20)
         setEvents(
-          fetchedEvents.sort(
-            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+          result.events.sort(
+            (a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
           ) || []
         )
       } catch (error: any) {

@@ -3,7 +3,7 @@ import {
   serendipityService,
   SerendipitySuggestion,
 } from "../services/serendipity.service";
-import { authMiddleware } from "../middlewares/auth.middleware";
+
 
 const router = Router();
 
@@ -18,6 +18,27 @@ interface SuggestionFeedback {
  * Controller for serendipity-related endpoints
  */
 class SerendipityController {
+  /**
+   * Verify suggestion ownership. Returns the suggestion if owned, sends error response if not.
+   */
+  private async verifySuggestionOwnership(
+    userId: string,
+    suggestionId: string,
+    res: Response
+  ): Promise<any | null> {
+    const suggestion =
+      await serendipityService.getSuggestionById(suggestionId);
+    if (!suggestion) {
+      res.status(404).json({ error: "Suggestion not found" });
+      return null;
+    }
+    if (suggestion.userId !== userId) {
+      res.status(403).json({ error: "Not authorized to modify this suggestion" });
+      return null;
+    }
+    return suggestion;
+  }
+
   /**
    * Get existing serendipitous suggestions for the user
    */
@@ -80,29 +101,15 @@ class SerendipityController {
    * Get cross-context connections for the user
    */
   async getCrossContextConnections(req: Request, res: Response): Promise<void> {
-    res.status(501).json({
-      error:
-        "Not Implemented: Service method findCrossContextConnections missing",
-    });
-  }
-
-  /**
-   * Generate a serendipitous moment for the user
-   */
-  async getSerendipitousMoment(req: Request, res: Response): Promise<void> {
-    res.status(501).json({
-      error:
-        "Not Implemented: Service method generateSerendipitousMoment missing",
-    });
-  }
-
-  /**
-   * Get a specific suggestion by ID
-   */
-  async getSuggestion(req: Request, res: Response): Promise<void> {
-    res
-      .status(501)
-      .json({ error: "Not Implemented: Service method getSuggestion missing" });
+    try {
+      const userId = req.user.id;
+      const connections =
+        await serendipityService.findCrossContextConnections(userId);
+      res.json(Array.isArray(connections) ? connections : []);
+    } catch (error) {
+      console.error("Error getting cross-context connections:", error);
+      res.status(500).json({ error: "Failed to get cross-context connections" });
+    }
   }
 
   /**
@@ -118,21 +125,10 @@ class SerendipityController {
     }
 
     try {
-      // TODO: Add ownership check when getSuggestionById is available in service
-      // const suggestion = await serendipityService.getSuggestionById(suggestionId);
-      // if (!suggestion || suggestion.userId !== userId) { ... }
+      const suggestion = await this.verifySuggestionOwnership(userId, suggestionId, res);
+      if (!suggestion) return;
 
-      const success =
-        await serendipityService.markSuggestionAsSeen(suggestionId);
-
-      if (!success) {
-        // Service method likely returns false if ID not found
-        res
-          .status(404)
-          .json({ error: "Suggestion not found or failed to mark as seen" });
-        return;
-      }
-
+      await serendipityService.markSuggestionAsSeen(suggestionId);
       res.status(200).json({ success: true });
     } catch (error) {
       console.error("Error marking suggestion as seen:", error);
@@ -153,20 +149,10 @@ class SerendipityController {
     }
 
     try {
-      // TODO: Add ownership check when getSuggestionById is available in service
-      // const suggestion = await serendipityService.getSuggestionById(suggestionId);
-      // if (!suggestion || suggestion.userId !== userId) { ... }
+      const suggestion = await this.verifySuggestionOwnership(userId, suggestionId, res);
+      if (!suggestion) return;
 
-      const success =
-        await serendipityService.markSuggestionAsActedOn(suggestionId);
-
-      if (!success) {
-        res.status(404).json({
-          error: "Suggestion not found or failed to mark as acted on",
-        });
-        return;
-      }
-
+      await serendipityService.markSuggestionAsActedOn(suggestionId);
       res.status(200).json({ success: true });
     } catch (error) {
       console.error("Error marking suggestion as acted on:", error);
@@ -187,33 +173,15 @@ class SerendipityController {
     }
 
     try {
-      // TODO: Add ownership check when getSuggestionById is available in service
-      // const suggestion = await serendipityService.getSuggestionById(suggestionId);
-      // if (!suggestion || suggestion.userId !== userId) { ... }
+      const suggestion = await this.verifySuggestionOwnership(userId, suggestionId, res);
+      if (!suggestion) return;
 
-      const success = await serendipityService.deleteSuggestion(suggestionId);
-
-      if (!success) {
-        res
-          .status(404)
-          .json({ error: "Suggestion not found or failed to delete" });
-        return;
-      }
-
+      await serendipityService.deleteSuggestion(suggestionId);
       res.status(204).send();
     } catch (error) {
       console.error("Error deleting suggestion:", error);
       res.status(500).json({ error: "Failed to delete suggestion" });
     }
-  }
-
-  /**
-   * Delete all suggestions for the authenticated user
-   */
-  async deleteAllSuggestions(req: Request, res: Response): Promise<void> {
-    res.status(501).json({
-      error: "Not Implemented: Service method deleteAllSuggestions missing",
-    });
   }
 
   /**
@@ -237,9 +205,8 @@ class SerendipityController {
     }
 
     try {
-      // TODO: Add ownership check when getSuggestionById is available in service
-      // const suggestion = await serendipityService.getSuggestionById(suggestionId);
-      // if (!suggestion || suggestion.userId !== userId) { ... }
+      const suggestion = await this.verifySuggestionOwnership(userId, suggestionId, res);
+      if (!suggestion) return;
 
       const feedback: SuggestionFeedback = {
         rating,
@@ -247,18 +214,8 @@ class SerendipityController {
         actedOn: actedOn === true,
       };
 
-      const success = await serendipityService.recordFeedback(
-        suggestionId,
-        feedback
-      );
-
-      if (success) {
-        res.json({ success: true });
-      } else {
-        res
-          .status(404)
-          .json({ error: "Suggestion not found or failed to record feedback" });
-      }
+      await serendipityService.recordFeedback(suggestionId, feedback);
+      res.json({ success: true });
     } catch (error) {
       console.error("Error recording feedback:", error);
       res.status(500).json({ error: "Failed to record feedback" });
@@ -284,22 +241,11 @@ class SerendipityController {
     }
 
     try {
-      // TODO: Add ownership check when getSuggestionById is available in service
-      // const suggestion = await serendipityService.getSuggestionById(suggestionId);
-      // if (!suggestion || suggestion.userId !== userId) { ... }
+      const suggestion = await this.verifySuggestionOwnership(userId, suggestionId, res);
+      if (!suggestion) return;
 
-      const success = await serendipityService.updateSuggestionMetadata(
-        suggestionId,
-        metadata
-      );
-
-      if (success) {
-        res.json({ success: true });
-      } else {
-        res
-          .status(404)
-          .json({ error: "Suggestion not found or failed to update metadata" });
-      }
+      await serendipityService.updateSuggestionMetadata(suggestionId, metadata);
+      res.json({ success: true });
     } catch (error) {
       console.error("Error updating suggestion metadata:", error);
       res.status(500).json({ error: "Failed to update metadata" });
@@ -310,23 +256,26 @@ class SerendipityController {
 const controller = new SerendipityController();
 
 // Define routes on the router instance
-router.use(authMiddleware); // Apply auth middleware to all routes
+// Auth applied at mount level in index.ts
 
 router.get("/suggestions", controller.getSuggestions.bind(controller));
 router.post("/suggestions", controller.generateSuggestions.bind(controller));
+router.post(
+  "/suggestions/generate",
+  controller.generateSuggestions.bind(controller)
+);
 
-// Commented out routes with missing service methods
-// router.get("/connections", controller.getCrossContextConnections.bind(controller));
-// router.get("/moment", controller.getSerendipitousMoment.bind(controller));
-// router.get("/suggestions/:suggestionId", controller.getSuggestion.bind(controller));
-// router.delete("/suggestions", controller.deleteAllSuggestions.bind(controller));
+router.get(
+  "/cross-context",
+  controller.getCrossContextConnections.bind(controller)
+);
 
 // Routes requiring ownership check (currently skipped)
-router.post(
+router.put(
   "/suggestions/:suggestionId/seen",
   controller.markAsSeen.bind(controller)
 );
-router.post(
+router.put(
   "/suggestions/:suggestionId/acted",
   controller.markAsActedOn.bind(controller)
 );

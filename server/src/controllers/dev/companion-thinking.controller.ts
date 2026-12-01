@@ -1,18 +1,45 @@
 import { Request, Response, Router } from "express";
 import { companionThinkingService } from "../../services/companion-thinking.service";
 import { companionStateService } from "../../services/companion-state.service";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+import {
+  authMiddleware,
+  requireAdmin,
+} from "../../middlewares/auth.middleware";
 import { contextService } from "../../services/context.service";
 import { ContextType } from "../../interfaces/context-type.enum";
 
 const router = Router();
+
+router.use(authMiddleware);
+
+const requireMatchingUserParam = (req: Request, res: Response): string | null => {
+  const authenticatedUserId = req.user?.id;
+
+  if (!authenticatedUserId) {
+    res.status(401).json({
+      success: false,
+      error: "Unauthorized",
+    });
+    return null;
+  }
+
+  if (req.params.userId && req.params.userId !== authenticatedUserId) {
+    res.status(403).json({
+      success: false,
+      error: "Forbidden",
+    });
+    return null;
+  }
+
+  return authenticatedUserId;
+};
 
 /**
  * Get the current status of the companion thinking service
  *
  * GET /api/companion-thinking/status
  */
-router.get("/status", authMiddleware, (req: Request, res: Response) => {
+router.get("/status", requireAdmin, (req: Request, res: Response) => {
   const isEnabled = companionThinkingService.isEnabled();
 
   return res.status(200).json({
@@ -28,7 +55,7 @@ router.get("/status", authMiddleware, (req: Request, res: Response) => {
  *
  * POST /api/companion-thinking/toggle
  */
-router.post("/toggle", authMiddleware, (req: Request, res: Response) => {
+router.post("/toggle", requireAdmin, (req: Request, res: Response) => {
   const { enabled } = req.body;
 
   if (typeof enabled !== "boolean") {
@@ -55,7 +82,7 @@ router.post("/toggle", authMiddleware, (req: Request, res: Response) => {
  *
  * POST /api/companion-thinking/analyze
  */
-router.post("/analyze", authMiddleware, async (req: Request, res: Response) => {
+router.post("/analyze", async (req: Request, res: Response) => {
   const userId = req.user.id;
   const { input, recentMessages } = req.body;
 
@@ -119,13 +146,9 @@ router.post("/analyze", authMiddleware, async (req: Request, res: Response) => {
  */
 router.get("/context/:userId", async (req, res) => {
   try {
-    const { userId } = req.params;
-
+    const userId = requireMatchingUserParam(req, res);
     if (!userId) {
-      return res.status(400).json({
-        success: false,
-        error: "User ID is required",
-      });
+      return;
     }
 
     // Get the AI thinking context
@@ -163,12 +186,13 @@ router.get("/context/:userId", async (req, res) => {
 
 router.post("/test", async (req: Request, res: Response) => {
   try {
-    const { userId, text } = req.body;
+    const userId = req.user!.id;
+    const { text } = req.body;
 
-    if (!userId || !text) {
+    if (!text) {
       return res.status(400).json({
         success: false,
-        error: "User ID and text are required",
+        error: "Text is required",
       });
     }
 
@@ -218,6 +242,7 @@ router.post("/test", async (req: Request, res: Response) => {
  */
 router.get("/records/:sessionId", async (req: Request, res: Response) => {
   try {
+    const userId = req.user!.id;
     const { sessionId } = req.params;
     const { limit = "10" } = req.query;
 
@@ -230,10 +255,10 @@ router.get("/records/:sessionId", async (req: Request, res: Response) => {
 
     const limitNum = parseInt(limit as string, 10) || 10;
 
-    // Get recent records from database
+    // Get recent records from database — scoped to authenticated user
     const ThinkingRecord =
       require("../../models/thinking-record.model").default;
-    const records = await ThinkingRecord.find({ sessionId })
+    const records = await ThinkingRecord.find({ sessionId, userId })
       .sort({ timestamp: -1 })
       .limit(limitNum);
 
@@ -263,12 +288,13 @@ router.get("/records/:sessionId", async (req: Request, res: Response) => {
  */
 router.post("/force-analysis", async (req: Request, res: Response) => {
   try {
-    const { userId, sessionId, text } = req.body;
+    const userId = req.user!.id;
+    const { sessionId, text } = req.body;
 
-    if (!userId || !sessionId || !text) {
+    if (!sessionId || !text) {
       return res.status(400).json({
         success: false,
-        error: "userId, sessionId and text are required",
+        error: "sessionId and text are required",
       });
     }
 

@@ -47,6 +47,15 @@ export interface IRoleplayState {
   items?: Record<string, any>;
   locations?: Record<string, any>;
   eventLog?: IRoleplayEventLogEntry[];
+  narrativeState?: {
+    tension: number; // 1-10
+    arc: "setup" | "rising" | "climax" | "falling" | "resolution";
+    nextBeat?: string; // What should happen next narratively (~10 words max)
+  };
+  eventSummaryCache?: {
+    summary: string;
+    coveredUpToIndex: number; // How many eventLog entries this summary covers
+  };
 }
 
 /**
@@ -202,7 +211,7 @@ const ActivitySchema = new Schema<IActivity>(
       type: String,
       required: true,
       enum: Object.values(ActivityType),
-      index: true,
+      default: ActivityType.NORMAL,
     },
     name: {
       type: String,
@@ -259,10 +268,9 @@ const ActivitySchema = new Schema<IActivity>(
 );
 
 // Create indexes for efficient querying
-ActivitySchema.index({ userId: 1, isActive: 1 });
+ActivitySchema.index({ userId: 1, isActive: 1, startTime: -1 });
 ActivitySchema.index({ sessionId: 1, isActive: 1 });
 ActivitySchema.index({ userId: 1, type: 1 });
-ActivitySchema.index({ userId: 1, createdAt: -1 });
 
 // Create the model
 export const Activity = mongoose.model<IActivity>("Activity", ActivitySchema);

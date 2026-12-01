@@ -1,4 +1,4 @@
-import express, { Request, Response } from "express";import { authMiddleware } from "../../middlewares/auth.middleware";
+import express, { Request, Response } from "express";
 import { loggerFactory } from "../../utils/logger.service";
 import { userStateService } from "../../services/user-state.service";
 import { notionService } from "../../services/productivity/notion.service";
@@ -7,8 +7,7 @@ import axios from "axios";
 const logger = loggerFactory.getLogger("NotionController");
 const router = express.Router();
 
-// Apply auth middleware to all notion routes
-router.use(authMiddleware);
+// Auth applied at mount level in index.ts
 
 /**
  * Save user's Notion integration settings

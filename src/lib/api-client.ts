@@ -1,3 +1,5 @@
+import { clearStoredAuthToken, storeAuthToken } from "./offline-queue";
+
 function getAuthToken(): string | null {
   // Check if running in a browser environment
   if (typeof window === "undefined" || typeof localStorage === "undefined") {
@@ -10,14 +12,33 @@ function getAuthToken(): string | null {
   return token || null;
 }
 
+function clearAuthSessionStorage(): void {
+  if (typeof window === "undefined" || typeof localStorage === "undefined") {
+    return;
+  }
+
+  localStorage.removeItem("authToken");
+  localStorage.removeItem("userData");
+  document.cookie =
+    "authToken=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  clearStoredAuthToken().catch(() => {});
+}
+
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
 const NEXTJS_API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:3000";
-const EXPRESS_API_BASE_URL = "http://localhost:5000"; // Assume Express runs on 5000
+  process.env.NEXT_PUBLIC_API_BASE_URL || (IS_PRODUCTION ? "" : "http://localhost:3000");
+export const EXPRESS_API_BASE_URL =
+  process.env.NEXT_PUBLIC_EXPRESS_API_BASE_URL || (IS_PRODUCTION ? "" : "http://localhost:5000");
+
+export function getAuthTokenSafe(): string | null {
+  return getAuthToken();
+}
 
 interface FetchOptions extends RequestInit {
   includeAuth?: boolean;
   body?: any;
   targetBackend?: "nextjs" | "express"; // Add option to target specific backend
+  retryingAfterRefresh?: boolean;
 }
 
 /**
@@ -31,18 +52,48 @@ export const apiClient = async <T = any>(
   const isExpressRoute =
     endpoint.startsWith("/auth") ||
     endpoint.startsWith("/chat") ||
-    endpoint.startsWith("/api/dev/companion-thinking");
+    endpoint.startsWith("/activities") ||
+    endpoint.startsWith("/api/activities") ||
+    endpoint.startsWith("/social") ||
+    endpoint.startsWith("/serendipity") ||
+    endpoint.startsWith("/admin") ||
+    endpoint.startsWith("/notifications") ||
+    endpoint.startsWith("/subscription") ||
+    endpoint.startsWith("/artifacts") ||
+    endpoint.startsWith("/api/dev/companion-thinking") ||
+    endpoint.startsWith("/folders") ||
+    endpoint.startsWith("/notes") ||
+    endpoint.startsWith("/timeline") ||
+    endpoint.startsWith("/users") ||
+    endpoint.startsWith("/memories") ||
+    endpoint.startsWith("/context") ||
+    endpoint.startsWith("/user-state") ||
+    endpoint.startsWith("/companion-state") ||
+    endpoint.startsWith("/ai-parameters") ||
+    endpoint.startsWith("/vector-db") ||
+    endpoint.startsWith("/telegram") ||
+    endpoint.startsWith("/scheduler") ||
+    endpoint.startsWith("/action-manager") ||
+    endpoint.startsWith("/actions") ||
+    endpoint.startsWith("/triggers") ||
+    endpoint.startsWith("/notion") ||
+    endpoint.startsWith("/plans") ||
+    endpoint.startsWith("/waitlist") ||
+    endpoint.startsWith("/feedback") ||
+    endpoint.startsWith("/account-deletion") ||
+    endpoint.startsWith("/health");
   const target =
     options.targetBackend || (isExpressRoute ? "express" : "nextjs");
   const baseUrl =
     target === "express" ? EXPRESS_API_BASE_URL : NEXTJS_API_BASE_URL;
 
-  const { includeAuth = true, headers = {}, body, ...restOptions } = options;
-
-  // For debug:
-  console.log(
-    `API call: ${options.method || "GET"} ${endpoint} to ${target} backend`
-  );
+  const {
+    includeAuth = true,
+    headers = {},
+    body,
+    retryingAfterRefresh = false,
+    ...restOptions
+  } = options;
 
   // Adjust endpoint for Express backend to include /api prefix
   const finalEndpoint =
@@ -57,9 +108,6 @@ export const apiClient = async <T = any>(
     const token = getAuthToken();
     if (token) {
       fetchHeaders.set("Authorization", `Bearer ${token}`);
-      console.log("Using auth token:", token.substring(0, 10) + "...");
-    } else {
-      console.warn("No auth token available for API call");
     }
   }
 
@@ -68,20 +116,17 @@ export const apiClient = async <T = any>(
   if (body && typeof body === "object" && !(body instanceof FormData)) {
     fetchHeaders.set("Content-Type", "application/json");
     requestBody = JSON.stringify(body);
-    console.log("Request body:", body);
   }
 
   const url = `${baseUrl}${finalEndpoint}`;
-  console.log(`Fetching: ${options.method || "GET"} ${url}`);
 
   try {
     const response = await fetch(url, {
       ...restOptions,
       headers: fetchHeaders,
       body: requestBody,
+      credentials: target === "express" ? "include" : restOptions.credentials,
     });
-
-    console.log(`Response status:`, response.status);
 
     // Attempt to parse JSON response, handle empty response
     let responseData: T;
@@ -92,21 +137,93 @@ export const apiClient = async <T = any>(
       contentType.includes("application/json")
     ) {
       responseData = await response.json();
-      console.log("Response data:", responseData);
     } else {
       // Handle non-JSON or empty responses appropriately
-      console.log("Non-JSON response:", response.statusText);
       responseData = undefined as T;
     }
 
     if (!response.ok) {
-      // Throw an error object with status and message if possible
       const errorData = responseData as any;
-      const errorMessage =
+      const fieldErrors = errorData?.errors?.fieldErrors;
+      const fieldErrorSummary =
+        fieldErrors && typeof fieldErrors === 'object'
+          ? Object.entries(fieldErrors)
+              .map(
+                ([k, v]) =>
+                  `${k}: ${(Array.isArray(v) ? v : [String(v)]).join(', ')}`
+              )
+              .join('; ')
+          : '';
+      const baseMessage =
         errorData?.message ||
+        errorData?.error ||
         response.statusText ||
         `Request failed with status ${response.status}`;
+      const errorMessage = fieldErrorSummary
+        ? `${baseMessage} — ${fieldErrorSummary}`
+        : baseMessage;
       console.error(`API Error (${response.status}): ${errorMessage}`);
+
+      if (
+        response.status === 401 &&
+        includeAuth &&
+        !retryingAfterRefresh &&
+        target === "express" &&
+        typeof window !== "undefined" &&
+        endpoint !== "/auth/refresh"
+      ) {
+        try {
+          const refreshResponse = await fetch(
+            `${EXPRESS_API_BASE_URL}/api/auth/refresh`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ clientType: "web" }),
+              credentials: "include",
+            }
+          );
+
+          if (refreshResponse.ok) {
+            const refreshData = await refreshResponse.json();
+            if (refreshData?.accessToken) {
+              localStorage.setItem("authToken", refreshData.accessToken);
+              document.cookie = `authToken=${refreshData.accessToken}; path=/; max-age=${24 * 60 * 60}; SameSite=Lax`;
+              storeAuthToken(refreshData.accessToken).catch(() => {});
+              if (refreshData.user) {
+                localStorage.setItem("userData", JSON.stringify(refreshData.user));
+              }
+
+              return apiClient<T>(endpoint, {
+                ...options,
+                retryingAfterRefresh: true,
+              });
+            }
+          }
+        } catch (refreshError) {
+          console.error("Token refresh failed:", refreshError);
+        }
+      }
+
+      // Only auto-redirect for authenticated requests (not login/register)
+      if (includeAuth && typeof window !== "undefined") {
+        // Handle 401 — clear auth and redirect to login
+        // Skip redirect for USER_NOT_FOUND (expired registration) so the verify form can handle it
+        if (response.status === 401 && errorData?.code !== "USER_NOT_FOUND") {
+          clearAuthSessionStorage();
+          window.location.href = "/login";
+        }
+
+        // Handle 403 — non-approved user redirect
+        if (
+          response.status === 403 &&
+          (errorData?.status || errorData?.message === "Account not approved")
+        ) {
+          window.location.href = "/pending-approval";
+        }
+      }
+
       const error = new Error(errorMessage) as any;
       error.status = response.status;
       error.response = responseData;

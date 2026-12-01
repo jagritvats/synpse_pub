@@ -1,6 +1,5 @@
-import { aiService } from "./ai.service";
-import { ContextService, contextService } from "./context.service";
-import { MemoryService, memoryService } from "./memory.service";
+import { aiService } from "./ai.service";import { ContextService, contextService } from "./context.service";
+import { MemoryService, memoryService, MemoryType } from "./memory.service";
 import { mongoVectorDbService } from "./mongo-vector-db.service";
 import { socialMediaService } from "./social/social-media.service";
 import { summaryService } from "./summary.service";
@@ -119,6 +118,23 @@ export class SerendipityService {
       5
     );
 
+    // Pull recent feedback so the AI can steer toward what the user actually liked
+    const feedback = await this.getRecentFeedback(userId, 10);
+    const liked = feedback.filter((f) => f.rating >= 4);
+    const disliked = feedback.filter((f) => f.rating <= 2);
+    const feedbackBlock =
+      liked.length === 0 && disliked.length === 0
+        ? ""
+        : `\n\nThe user has rated past suggestions. Lean toward patterns they liked; avoid patterns they disliked.\n${
+            liked.length > 0
+              ? `LIKED (4-5★):\n${liked.map((f) => `- [${f.type}] ${f.content}`).join("\n")}\n`
+              : ""
+          }${
+            disliked.length > 0
+              ? `DISLIKED (1-2★):\n${disliked.map((f) => `- [${f.type}] ${f.content}`).join("\n")}\n`
+              : ""
+          }`;
+
     // Build prompt for AI
     const prompt = `Generate ${finalParams.maxSuggestions} serendipitous suggestions for the user based on their context and memories.
 Each suggestion should be relevant, timely, and valuable.
@@ -127,11 +143,11 @@ User Context:
 ${JSON.stringify(context, null, 2)}
 
 Important Memories:
-${memories.map((m) => `- ${m.text} (Importance: ${m.importance})`).join("\n")}
+${memories.map((m) => `- ${m.memory.text} (Importance: ${m.memory.importance})`).join("\n")}
 
 Recent Interactions:
 ${recentVectorDocs.map((r) => `- ${r.document.text}`).join("\n")}
-
+${feedbackBlock}
 Focus on these suggestion types: ${finalParams.priorityTypes.join(", ")}
 Creativity level: ${finalParams.creativity} (0.0-1.0)
 
@@ -146,14 +162,14 @@ Format as JSON array.`;
 
     try {
       // Generate suggestions with AI
-      const response = await aiService.generateAuxiliaryResponse(
-        prompt,
-        {
-          temperature: finalParams.creativity,
-          max_tokens: 1500,
-          model: "gpt-4-turbo-preview", // Use appropriate model
-        },
-        "You are an AI specialized in creating personalized serendipitous suggestions for users based on their context and memories. Format output as valid JSON array."
+      // const response = await aiService.getCompletion(prompt, {
+      //   temperature: finalParams.creativity,
+      //   max_tokens: 1500,
+      //   model: "gpt-4-turbo-preview", // Use appropriate model
+      // });
+      const response = await aiService.generateResponse(
+        [{ role: "user", content: prompt }],
+        { ...aiService.getParameters(), temperature: finalParams.creativity, max_tokens: 1500 }
       );
 
       let aiSuggestions;
@@ -275,7 +291,7 @@ Format as JSON array.`;
         content: sugg.content,
         type: sugg.type,
         relevanceScore: sugg.relevanceScore,
-        reasoning: sugg.reasoning,
+        reasoning: sugg.reasoning || "",
         createdAt: sugg.createdAt,
         expiresAt: sugg.expiresAt,
         seen: sugg.seen,
@@ -285,6 +301,18 @@ Format as JSON array.`;
     } catch (error) {
       console.error("Error getting serendipity suggestions:", error);
       return [];
+    }
+  }
+
+  /**
+   * Get a suggestion by ID
+   */
+  async getSuggestionById(suggestionId: string): Promise<any | null> {
+    try {
+      return await SerendipitySuggestionModel.findById(suggestionId).exec();
+    } catch (error) {
+      console.error("Error getting suggestion by ID:", error);
+      return null;
     }
   }
 
@@ -404,6 +432,35 @@ Format as JSON array.`;
   /**
    * Record user feedback on a suggestion
    */
+  /**
+   * Fetch recent suggestions for a user that have user-supplied feedback.
+   * Used to steer future generations toward what the user liked.
+   */
+  async getRecentFeedback(
+    userId: string,
+    limit: number = 10
+  ): Promise<Array<{ content: string; type: string; rating: number; actedOn: boolean }>> {
+    try {
+      const docs = await SerendipitySuggestionModel.find({
+        userId,
+        "metadata.feedback.rating": { $exists: true },
+      })
+        .sort({ "metadata.feedback.timestamp": -1 })
+        .limit(limit)
+        .exec();
+
+      return docs.map((d: any) => ({
+        content: d.content,
+        type: d.type,
+        rating: d.metadata?.feedback?.rating ?? 3,
+        actedOn: Boolean(d.actedOn),
+      }));
+    } catch (error) {
+      console.error("Error fetching recent feedback:", error);
+      return [];
+    }
+  }
+
   async recordFeedback(
     suggestionId: string,
     feedback: {
@@ -439,7 +496,7 @@ Format as JSON array.`;
         await this.memoryService.addMemory(
           suggestion.userId,
           `Serendipity suggestion: ${suggestion.content}`,
-          "REFLECTION",
+          MemoryType.MEDIUM_TERM,
           "serendipity",
           {
             suggestionType: suggestion.type,
@@ -472,10 +529,11 @@ Format as JSON array.`;
         false // Use async mode
       );
 
-      // Get current context
+      // Get current context (pass userId so time resolves to the user's timezone)
       const currentContext = await this.contextService.generateContext(
         true,
-        true
+        true,
+        userId
       );
 
       // Build prompt for AI
@@ -496,7 +554,11 @@ Format as JSON array.`;
       `;
 
       // Generate connections with AI
-      const response = await aiService.generateResponse(prompt);
+      // const response = await aiService.generateResponse(prompt);
+      const response = await aiService.generateResponse(
+        [{ role: "user", content: prompt }],
+        aiService.getParameters()
+      );
 
       if (!response || !response.text) {
         return [];

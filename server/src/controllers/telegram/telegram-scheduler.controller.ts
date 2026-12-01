@@ -1,4 +1,4 @@
-import { Request, Response, Router } from "express";import { authMiddleware } from "../../middlewares/auth.middleware";
+import { Request, Response, Router } from "express";
 import { telegramSchedulerService } from "../../services/telegram/telegram-scheduler.service";
 import { loggerFactory } from "../../utils/logger.service";
 
@@ -10,10 +10,10 @@ const router = Router();
  *
  * POST /api/telegram/scheduler/start
  */
-router.post("/start", authMiddleware, (req: Request, res: Response) => {
+router.post("/start", (req: Request, res: Response) => {
   try {
     // Only admins should be able to start/stop the scheduler
-    if (!req.user || !req.user.isAdmin) {
+    if (!req.user || req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: "Unauthorized: Admin privileges required",
@@ -41,10 +41,10 @@ router.post("/start", authMiddleware, (req: Request, res: Response) => {
  *
  * POST /api/telegram/scheduler/stop
  */
-router.post("/stop", authMiddleware, (req: Request, res: Response) => {
+router.post("/stop", (req: Request, res: Response) => {
   try {
     // Only admins should be able to start/stop the scheduler
-    if (!req.user || !req.user.isAdmin) {
+    if (!req.user || req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: "Unauthorized: Admin privileges required",
@@ -72,10 +72,10 @@ router.post("/stop", authMiddleware, (req: Request, res: Response) => {
  *
  * POST /api/telegram/scheduler/run
  */
-router.post("/run", authMiddleware, async (req: Request, res: Response) => {
+router.post("/run", async (req: Request, res: Response) => {
   try {
     // Only admins should be able to run the scheduler manually
-    if (!req.user || !req.user.isAdmin) {
+    if (!req.user || req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: "Unauthorized: Admin privileges required",
@@ -106,11 +106,10 @@ router.post("/run", authMiddleware, async (req: Request, res: Response) => {
  */
 router.post(
   "/send/:userId",
-  authMiddleware,
   async (req: Request, res: Response) => {
     try {
       // Only admins should be able to send scheduled messages manually
-      if (!req.user || !req.user.isAdmin) {
+      if (!req.user || req.user.role !== 'admin') {
         return res.status(403).json({
           success: false,
           message: "Unauthorized: Admin privileges required",
@@ -119,10 +118,10 @@ router.post(
 
       const { userId } = req.params;
 
-      if (!userId.startsWith("telegram_")) {
+      if (!userId) {
         return res.status(400).json({
           success: false,
-          message: "Invalid user ID format. Must start with 'telegram_'",
+          message: "User ID is required",
         });
       }
 

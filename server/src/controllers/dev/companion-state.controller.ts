@@ -1,11 +1,11 @@
 import express from "express";import { companionStateService } from "../../services/companion-state.service";
-import { CompanionEmotion } from "../../models/companion-state.model";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+import { CompanionEmotion, PersonalityArchetype } from "../../models/companion-state.model";
+import { contentPolicyService } from "../../services/content-policy.service";
+
 
 const router = express.Router();
 
-// Apply authentication middleware to all routes
-router.use(authMiddleware);
+// Auth applied at mount level in index.ts
 
 /**
  * Get companion state for the authenticated user
@@ -86,11 +86,13 @@ router.get("/thoughts", async (req, res) => {
     const userId = req.user.id;
     const limit = parseInt(req.query.limit as string) || 10;
     const category = req.query.category as string;
+    const meaningfulOnly = req.query.meaningful === "true";
 
     const thoughts = await companionStateService.getRecentThoughts(
       userId,
       limit,
-      category
+      category as any,
+      meaningfulOnly
     );
 
     res.json(thoughts);
@@ -316,6 +318,142 @@ router.put("/ai/goals", async (req, res) => {
   } catch (error) {
     console.error("Error updating AI goals:", error);
     res.status(500).json({ error: "Failed to update AI goals" });
+  }
+});
+
+/**
+ * Get companion persona
+ * GET /api/companion-state/persona
+ */
+router.get("/persona", async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const persona = await companionStateService.getPersona(userId);
+    res.json(persona);
+  } catch (error) {
+    console.error("Error getting companion persona:", error);
+    res.status(500).json({ error: "Failed to get companion persona" });
+  }
+});
+
+/**
+ * Update companion persona (partial)
+ * PUT /api/companion-state/persona
+ * Body: Partial<ICompanionPersona>
+ */
+router.put("/persona", async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const update = req.body;
+
+    // Validate string field lengths
+    const stringLimits: Record<string, number> = {
+      name: 50, gender: 30, age: 30, pronouns: 30,
+      appearance: 250, dressStyle: 150,
+      backstory: 500, situation: 250,
+      communicationStyle: 250,
+      responseDirective: 200, exampleMessage: 250,
+    };
+
+    for (const [field, max] of Object.entries(stringLimits)) {
+      if (update[field] !== undefined && typeof update[field] === "string" && update[field].length > max) {
+        return res.status(400).json({ error: `${field} exceeds maximum length of ${max} characters` });
+      }
+    }
+
+    // Validate array field lengths
+    const arrayLimits: Record<string, number> = {
+      personalityTraits: 8, quirks: 5, motivations: 5, values: 5,
+    };
+
+    for (const [field, max] of Object.entries(arrayLimits)) {
+      if (update[field] !== undefined) {
+        if (!Array.isArray(update[field])) {
+          return res.status(400).json({ error: `${field} must be an array` });
+        }
+        if (update[field].length > max) {
+          return res.status(400).json({ error: `${field} exceeds maximum of ${max} items` });
+        }
+      }
+    }
+
+    // Content safety validation on persona fields
+    const personaCheck = contentPolicyService.validatePersonaFields({
+      backstory: update.backstory,
+      responseDirective: update.responseDirective,
+      situation: update.situation,
+      communicationStyle: update.communicationStyle,
+      exampleMessage: update.exampleMessage,
+    });
+    if (!personaCheck.valid) {
+      return res.status(400).json({
+        error: `Persona contains restricted content in: ${personaCheck.blockedFields.join(", ")}`,
+      });
+    }
+
+    const persona = await companionStateService.updatePersona(userId, update);
+    res.json(persona);
+  } catch (error) {
+    console.error("Error updating companion persona:", error);
+    res.status(500).json({ error: "Failed to update companion persona" });
+  }
+});
+
+/**
+ * Reset companion persona to defaults
+ * POST /api/companion-state/persona/reset
+ */
+router.post("/persona/reset", async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const persona = await companionStateService.resetPersona(userId);
+    res.json(persona);
+  } catch (error) {
+    console.error("Error resetting companion persona:", error);
+    res.status(500).json({ error: "Failed to reset companion persona" });
+  }
+});
+
+/**
+ * Get personality archetype for the authenticated user
+ * GET /api/companion-state/archetype
+ */
+router.get("/archetype", async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const state = await companionStateService.getOrCreateCompanionState(userId);
+    res.json({ archetype: state.personalityArchetype || PersonalityArchetype.WARM });
+  } catch (error) {
+    console.error("Error getting personality archetype:", error);
+    res.status(500).json({ error: "Failed to get personality archetype" });
+  }
+});
+
+/**
+ * Update personality archetype for the authenticated user
+ * PUT /api/companion-state/archetype
+ * Body: { archetype: "warm" | "guide" }
+ */
+router.put("/archetype", async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { archetype } = req.body;
+
+    if (!Object.values(PersonalityArchetype).includes(archetype)) {
+      return res.status(400).json({
+        error: "Invalid archetype",
+        validArchetypes: Object.values(PersonalityArchetype),
+      });
+    }
+
+    const state = await companionStateService.getOrCreateCompanionState(userId);
+    state.personalityArchetype = archetype;
+    await state.save();
+
+    res.json({ archetype: state.personalityArchetype });
+  } catch (error) {
+    console.error("Error updating personality archetype:", error);
+    res.status(500).json({ error: "Failed to update personality archetype" });
   }
 });
 

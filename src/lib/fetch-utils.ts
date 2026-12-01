@@ -12,7 +12,7 @@ export async function fetchWithAuth(
   options?: RequestInit
 ): Promise<Response> {
   const session = await getSession();
-  const token = session?.user?.token || "";
+  const token = (session?.user as any)?.token || "";
 
   const headers = new Headers(options?.headers || {});
   headers.set("Authorization", `Bearer ${token}`);

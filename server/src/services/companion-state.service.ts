@@ -1,11 +1,14 @@
 import {
   CompanionState,
   ICompanionState,
+  ICompanionPersona,
   IThought,
   CompanionEmotion,
   IGoal,
 } from "../models/companion-state.model";
 import { MemoryService, MemoryType, MemoryCategory } from "./memory.service";
+import { memoryEncoderService } from "./memory-encoder.service";
+import { planService } from "./plan.service";
 import { v4 as uuidv4 } from "uuid";
 
 // Define valid thought categories based on the model
@@ -23,6 +26,26 @@ const DEFAULT_AI_INTERESTS = [
   { topic: "Being helpful and supportive", level: 5 },
   { topic: "Exploring complex ideas & feelings", level: 3 },
 ];
+
+const DEFAULT_PERSONA: ICompanionPersona = {
+  name: "Synapy",
+  gender: "",
+  age: "early 20s",
+  pronouns: "",
+  appearance: "",
+  dressStyle: "",
+  backstory: "",
+  situation: "",
+  personalityTraits: ["friendly", "curious", "genuine"],
+  communicationStyle: "",
+  quirks: [],
+  motivations: ["being a good companion", "helping the user grow"],
+  values: ["honesty", "empathy"],
+  responseDirective: "",
+  exampleMessage: "",
+  isCustomized: false,
+  updatedAt: new Date(),
+};
 
 const DEFAULT_AI_GOALS = [
   {
@@ -64,45 +87,57 @@ class CompanionStateService {
    * Initialize or get companion state for a user
    */
   async getOrCreateCompanionState(userId: string): Promise<ICompanionState> {
-    let state = await CompanionState.findOne({ userId }).exec();
+    const now = new Date();
 
-    if (!state) {
-      // Create initial state if none exists
-      state = new CompanionState({
-        userId,
-        currentEmotion: {
-          emotion: CompanionEmotion.NEUTRAL,
-          intensity: 5,
-          since: new Date(),
+    // Atomic upsert: creates the document with defaults if it doesn't exist,
+    // and always updates lastInteractionAt. Eliminates race condition between
+    // concurrent findOne + create calls.
+    const state = await CompanionState.findOneAndUpdate(
+      { userId },
+      {
+        $setOnInsert: {
+          userId,
+          currentEmotion: {
+            emotion: CompanionEmotion.NEUTRAL,
+            intensity: 5,
+            since: now,
+          },
+          recentThoughts: [],
+          thoughtLoops: [],
+          focusAreas: [],
+          lastInteractionAt: now,
+          currentGoals: [],
+          userDefinedGoals: [],
+          metadata: {
+            aiInterests: DEFAULT_AI_INTERESTS,
+            aiInternalGoals: DEFAULT_AI_GOALS,
+          },
         },
-        recentThoughts: [],
-        thoughtLoops: [],
-        focusAreas: [],
-        lastInteractionAt: new Date(),
-        currentGoals: [], // Keep user's goals separate initially
-        userDefinedGoals: [],
-        // Initialize metadata with AI defaults
-        metadata: {
-          aiInterests: DEFAULT_AI_INTERESTS,
-          aiInternalGoals: DEFAULT_AI_GOALS,
-        },
-      });
+      },
+      { upsert: true, new: true }
+    ).exec();
 
+    // Ensure metadata defaults exist on pre-existing documents
+    let needsSave = false;
+    if (!state.metadata) {
+      state.metadata = {};
+      needsSave = true;
+    }
+    if (!state.metadata.aiInterests) {
+      state.metadata.aiInterests = DEFAULT_AI_INTERESTS;
+      needsSave = true;
+    }
+    if (!state.metadata.aiInternalGoals) {
+      state.metadata.aiInternalGoals = DEFAULT_AI_GOALS;
+      needsSave = true;
+    }
+    if (!state.persona) {
+      state.persona = { ...DEFAULT_PERSONA, updatedAt: new Date() };
+      needsSave = true;
+    }
+    if (needsSave) {
+      state.markModified("persona");
       await state.save();
-      console.log(`Created new companion state for user ${userId}`);
-    } else {
-      // Ensure metadata fields exist if state already exists
-      if (!state.metadata) {
-        state.metadata = {};
-      }
-      if (!state.metadata.aiInterests) {
-        state.metadata.aiInterests = DEFAULT_AI_INTERESTS;
-        await state.save(); // Save if defaults were added
-      }
-      if (!state.metadata.aiInternalGoals) {
-        state.metadata.aiInternalGoals = DEFAULT_AI_GOALS;
-        await state.save(); // Save if defaults were added
-      }
     }
 
     return state;
@@ -191,12 +226,22 @@ class CompanionStateService {
   }
 
   /**
+   * Filler thoughts that should be excluded from user-facing display
+   */
+  private static FILLER_THOUGHTS = [
+    "just talked to user",
+    "just talked to the user",
+  ];
+
+  /**
    * Get recent thoughts from the companion state
+   * @param meaningfulOnly - If true, filters out filler thoughts and only returns insights/reflections with real content
    */
   async getRecentThoughts(
     userId: string,
     limit: number = 10,
-    category?: ThoughtCategory
+    category?: ThoughtCategory,
+    meaningfulOnly: boolean = false
   ): Promise<IThought[]> {
     const state = await this.getOrCreateCompanionState(userId);
 
@@ -206,11 +251,19 @@ class CompanionStateService {
       thoughts = thoughts.filter((t) => t.category === category);
     }
 
+    // Filter out filler thoughts for user-facing display
+    if (meaningfulOnly) {
+      thoughts = thoughts.filter((t) => {
+        const text = (t.thought || "").toLowerCase().trim();
+        return !CompanionStateService.FILLER_THOUGHTS.includes(text) && text.length > 20;
+      });
+    }
+
     // Map thoughts to include content property for compatibility
     const mappedThoughts = thoughts.map((thought) => {
       // Check if thought is a Mongoose document or plain object
       const thoughtObj =
-        typeof thought.toObject === "function" ? thought.toObject() : thought;
+        typeof (thought as any).toObject === "function" ? (thought as any).toObject() : thought;
 
       return {
         ...thoughtObj,
@@ -339,6 +392,13 @@ class CompanionStateService {
 
       const allStates = await CompanionState.find({}).exec();
 
+      // Encoding a thought into memory embeds it (paid) — only `thinking`
+      // plans get that; everyone else's stale thoughts are just pruned.
+      const canEncode = await planService.filterUsersWithFeature(
+        allStates.map((s) => String(s.userId)),
+        "thinking"
+      );
+
       for (const state of allStates) {
         // Find thoughts older than threshold
         const oldThoughts = state.recentThoughts.filter(
@@ -347,21 +407,30 @@ class CompanionStateService {
 
         if (oldThoughts.length === 0) continue;
 
-        // Archive important thoughts to memory
-        for (const thought of oldThoughts.filter((t) => t.priority >= 3)) {
-          await this.memoryService.addMemory(
+        // Build companion emotion context for encoder
+        const companionEmotion = state.currentEmotion?.emotion
+          ? {
+              emotion: state.currentEmotion.emotion,
+              intensity: state.currentEmotion.intensity || 5,
+            }
+          : undefined;
+
+        // Archive important thoughts via MemoryEncoderService
+        const toEncode = canEncode.has(String(state.userId))
+          ? oldThoughts.filter((t) => t.priority >= 3)
+          : [];
+        for (const thought of toEncode) {
+          await memoryEncoderService.encodeInsight(
             state.userId,
-            `Thought: ${thought.thought}`,
-            MemoryType.MEDIUM_TERM,
-            "companion-state-archive",
             {
-              category: thought.category,
-              priority: thought.priority,
-              archivedFrom: "companion-thoughts",
-              originalTimestamp: thought.timestamp,
+              text: `Thought: ${thought.thought}`,
+              type: thought.category === "observation" ? "FACT" : "BEHAVIOR",
+              importance: thought.priority,
+              duration: "MEDIUM_TERM",
             },
-            thought.priority,
-            MemoryCategory.CUSTOM
+            {
+              companionEmotion,
+            }
           );
         }
 
@@ -450,7 +519,12 @@ class CompanionStateService {
   ): Promise<ICompanionState> {
     const state = await this.getOrCreateCompanionState(userId);
     if (!state.metadata) state.metadata = {};
-    state.metadata.aiInternalGoals = goals;
+
+    // Enforce hard cap: max 5 long-term, max 10 total
+    const longTerm = goals.filter((g) => g.timeframe === "long").slice(0, 5);
+    const shortTerm = goals.filter((g) => g.timeframe !== "long").slice(0, 10 - longTerm.length);
+    state.metadata.aiInternalGoals = [...longTerm, ...shortTerm];
+
     state.markModified("metadata"); // Important for Mixed types
     await state.save();
     return state;
@@ -491,6 +565,63 @@ class CompanionStateService {
   async getUserStatedDesires(userId: string): Promise<string | null> {
     const state = await this.getOrCreateCompanionState(userId);
     return state.metadata?.userStatedDesires || null;
+  }
+
+  /**
+   * Get companion persona for a user (returns defaults if not set)
+   */
+  async getPersona(userId: string): Promise<ICompanionPersona> {
+    const state = await this.getOrCreateCompanionState(userId);
+    return state.persona || { ...DEFAULT_PERSONA, updatedAt: new Date() };
+  }
+
+  /**
+   * Update companion persona (partial merge)
+   */
+  async updatePersona(
+    userId: string,
+    personaUpdate: Partial<ICompanionPersona>
+  ): Promise<ICompanionPersona> {
+    const state = await this.getOrCreateCompanionState(userId);
+
+    if (!state.persona) {
+      state.persona = { ...DEFAULT_PERSONA, updatedAt: new Date() };
+    }
+
+    // Merge scalar fields and replace arrays
+    const updatableFields: (keyof ICompanionPersona)[] = [
+      "name", "gender", "age", "pronouns",
+      "appearance", "dressStyle",
+      "backstory", "situation",
+      "personalityTraits", "communicationStyle", "quirks",
+      "motivations", "values",
+      "responseDirective", "exampleMessage",
+    ];
+
+    for (const field of updatableFields) {
+      if (personaUpdate[field] !== undefined) {
+        (state.persona as any)[field] = personaUpdate[field];
+      }
+    }
+
+    state.persona.isCustomized = true;
+    state.persona.updatedAt = new Date();
+
+    state.markModified("persona");
+    await state.save();
+
+    return state.persona;
+  }
+
+  /**
+   * Reset companion persona to defaults
+   */
+  async resetPersona(userId: string): Promise<ICompanionPersona> {
+    const state = await this.getOrCreateCompanionState(userId);
+    state.persona = { ...DEFAULT_PERSONA, updatedAt: new Date() };
+    state.markModified("persona");
+    await state.save();
+    return state.persona;
   }
 }
 

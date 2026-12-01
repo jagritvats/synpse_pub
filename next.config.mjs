@@ -1,10 +1,26 @@
+import withSerwistInit from "@serwist/next";
+
+const withSerwist = withSerwistInit({
+  swSrc: "src/sw.ts",
+  swDest: "public/sw.js",
+  disable: process.env.NODE_ENV === "development",
+});
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  output: "standalone",
+  eslint: {
+    ignoreDuringBuilds: true,
+  },
   async redirects() {
     return [
-      // Redirect old companion-related pages to new combined pages
       {
         source: '/settings/user-goals',
+        destination: '/settings/prompt',
+        permanent: true,
+      },
+      {
+        source: '/settings/interests',
         destination: '/settings/prompt',
         permanent: true,
       },
@@ -14,12 +30,12 @@ const nextConfig = {
         permanent: true,
       },
       {
-        source: '/settings/ai-interests',
-        destination: '/settings/companion-state',
+        source: '/subscription',
+        destination: '/settings/usage',
         permanent: true,
       },
     ]
   },
 };
 
-export default nextConfig;
+export default withSerwist(nextConfig);

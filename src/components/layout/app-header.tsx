@@ -33,7 +33,7 @@ export function AppHeader() {
             {/* Add your logo here if you have one */}
             {/* <YourLogo className="h-6 w-6" /> */}
             <span className="hidden font-bold sm:inline-block">
-              Synapse
+              Synpse
             </span>
           </Link>
           {/* Add main navigation links here if needed */}

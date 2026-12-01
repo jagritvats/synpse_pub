@@ -1,6 +1,7 @@
 import { verifyToken } from "@/lib/jwt";
 import type { User } from "@/lib/types";
 import { db } from "@/lib/db";
+// @ts-ignore — mongodb types not available in frontend tsconfig
 import { ObjectId } from "mongodb";
 import { headers } from "next/headers";
 
@@ -13,14 +14,12 @@ export async function getUser(): Promise<User | null> {
 
   // For server components (Server-Side Rendering)
   try {
-    // Check headers for Authorization token first
     const headersList = headers();
     const authorization = headersList.get("Authorization");
     if (authorization && authorization.startsWith("Bearer ")) {
       token = authorization.split("Bearer ")[1];
     }
   } catch (error) {
-    // Headers might not be available in all contexts
     console.error("Error accessing headers:", error);
   }
 
@@ -31,7 +30,6 @@ export async function getUser(): Promise<User | null> {
   try {
     const payload = await verifyToken(token);
 
-    // Get fresh user data from database
     const user = await db
       .collection("users")
       .findOne({ _id: new ObjectId(payload.id) });
@@ -44,8 +42,9 @@ export async function getUser(): Promise<User | null> {
       id: user._id.toString(),
       name: user.name,
       email: user.email,
-      subscription: user.subscription,
-      verified: user.verified,
+      role: user.role || "user",
+      status: user.status || "pending",
+      plan: user.plan || "free",
     } as User;
   } catch (error) {
     console.error("Error verifying token:", error);

@@ -1,15 +1,20 @@
-import { Ollama } from "@langchain/ollama";
+import { ChatOllama } from "@langchain/ollama";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { ChatOpenAI } from "@langchain/openai";
+import { ChatXAI } from "@langchain/xai";
 import { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { OpenAI } from "openai";
-import { modelEnum } from "../constants/models";
 
-// Define interfaces and enums directly or import from ai.service if they remain there
-// For clarity, defining them here.
+// Hard timeout for AI provider HTTP requests. Belt-and-suspenders alongside
+// the AbortController in ai.service.ts — covers cases where the LangChain
+// signal plumbing doesn't reach the underlying client (e.g., stream stalls).
+const AI_CALL_TIMEOUT_MS = 90_000;
+
 export enum LLMProvider {
   OLLAMA = "ollama",
   GOOGLE = "google",
   OPENAI = "openai",
+  XAI = "xai",
   CUSTOM = "custom",
 }
 
@@ -21,7 +26,7 @@ export interface AIParameters {
   frequency_penalty?: number;
   presence_penalty?: number;
   stop_sequences?: string[];
-  provider?: LLMProvider; // Make provider optional, deduce if not present
+  provider?: LLMProvider;
   endpointUrl?: string;
   apiKey?: string;
 }
@@ -30,100 +35,158 @@ interface DefaultModels {
   [LLMProvider.OLLAMA]: string;
   [LLMProvider.GOOGLE]: string;
   [LLMProvider.OPENAI]: string;
+  [LLMProvider.XAI]: string;
 }
 
 /**
  * Service responsible for initializing, configuring, and providing LLM instances.
+ * All 4 providers (Ollama, Google, OpenAI, xAI) are unified under BaseChatModel.
  */
 class ModelService {
   private ollamaModel: BaseChatModel | null = null;
   private googleModel: BaseChatModel | null = null;
-  private openaiClient: OpenAI | null = null;
-  private useOpenAI: boolean = false;
+  private openaiModel: BaseChatModel | null = null;
+  private xaiModel: BaseChatModel | null = null;
+  // Raw OpenAI-compatible client for xAI image generation (images.generate API)
+  private xaiRawClient: OpenAI | null = null;
 
   private defaultModels: DefaultModels = {
-    [LLMProvider.OLLAMA]: modelEnum.sth, // TODO: Make defaults configurable via env
+    [LLMProvider.OLLAMA]: "dmuse",
     [LLMProvider.GOOGLE]: "gemini-pro",
     [LLMProvider.OPENAI]: "gpt-3.5-turbo",
+    [LLMProvider.XAI]: process.env.XAI_CHAT_MODEL || "grok-4-1-fast-non-reasoning",
   };
 
   constructor() {
     console.log("[ModelService] Initializing...");
-    this.initializeDefaultModels();
-    this.initializeOpenAIClient();
+    if (process.env.DISABLE_OLLAMA === "true") {
+      console.log("[ModelService] DISABLE_OLLAMA=true, skipping Ollama initialization");
+    } else {
+      this.initializeOllamaModel();
+    }
+    this.initializeGoogleModel();
+    this.initializeOpenAIModel();
+    this.initializeXAIModel();
     console.log("[ModelService] Initialized.");
   }
 
-  private initializeDefaultModels(): void {
-    // Initialize Ollama model
+  private initializeOllamaModel(): void {
     try {
-      // @ts-ignore: Type compatibility issues with Ollama and BaseChatModel
-      this.ollamaModel = new Ollama({
+      this.ollamaModel = new ChatOllama({
         baseUrl: process.env.OLLAMA_BASE_URL || "http://localhost:11434",
         model: this.defaultModels[LLMProvider.OLLAMA],
-        temperature: 0.7, // Default temp for singleton
+        temperature: 0.7,
+        // ChatOllama doesn't accept `timeout` directly; relies on AbortSignal
+        // passed at invocation time (see ai.service.ts).
       });
       console.log("[ModelService] Default Ollama model initialized");
     } catch (error) {
-      console.error(
-        "[ModelService] Failed to initialize default Ollama model:",
-        error
-      );
+      console.error("[ModelService] Failed to initialize default Ollama model:", error);
       this.ollamaModel = null;
     }
+  }
 
-    // Initialize Google model if API key is available
+  private initializeGoogleModel(): void {
     if (process.env.GOOGLE_API_KEY) {
       try {
         this.googleModel = new ChatGoogleGenerativeAI({
           apiKey: process.env.GOOGLE_API_KEY,
-          modelName: this.defaultModels[LLMProvider.GOOGLE],
-          temperature: 0.7, // Default temp for singleton
-          maxOutputTokens: 1000, // Default max tokens
+          model: this.defaultModels[LLMProvider.GOOGLE],
+          temperature: 0.7,
+          maxOutputTokens: 1000,
+          maxRetries: 2,
         });
         console.log("[ModelService] Default Google AI model initialized");
       } catch (error) {
-        console.error(
-          "[ModelService] Failed to initialize default Google AI model:",
-          error
-        );
+        console.error("[ModelService] Failed to initialize default Google AI model:", error);
         this.googleModel = null;
       }
     } else {
-      console.warn(
-        "[ModelService] Google API Key not found, skipping default Google model initialization."
-      );
+      console.warn("[ModelService] Google API Key not found, skipping Google model initialization.");
     }
   }
 
-  private initializeOpenAIClient(): void {
+  private initializeOpenAIModel(): void {
     if (process.env.OPENAI_API_KEY) {
       try {
-        this.openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-        this.useOpenAI = true;
-        console.log("[ModelService] OpenAI client initialized");
+        this.openaiModel = new ChatOpenAI({
+          apiKey: process.env.OPENAI_API_KEY,
+          model: this.defaultModels[LLMProvider.OPENAI],
+          temperature: 0.7,
+          timeout: AI_CALL_TIMEOUT_MS,
+          maxRetries: 2,
+        });
+        console.log("[ModelService] OpenAI model initialized");
       } catch (error) {
-        console.error(
-          "[ModelService] Failed to initialize OpenAI client:",
-          error
-        );
-        this.openaiClient = null;
-        this.useOpenAI = false;
+        console.error("[ModelService] Failed to initialize OpenAI model:", error);
+        this.openaiModel = null;
       }
     } else {
-      console.warn(
-        "[ModelService] OpenAI API Key not found, OpenAI provider unavailable."
-      );
-      this.useOpenAI = false;
+      console.warn("[ModelService] OpenAI API Key not found, OpenAI provider unavailable.");
     }
   }
 
-  public getOpenAIClient(): OpenAI | null {
-    return this.openaiClient;
+  private initializeXAIModel(): void {
+    if (process.env.XAI_API_KEY) {
+      try {
+        this.xaiModel = new ChatXAI({
+          apiKey: process.env.XAI_API_KEY,
+          model: this.defaultModels[LLMProvider.XAI],
+          temperature: 0.7,
+          maxRetries: 2,
+          // ChatXAIInput doesn't expose a `timeout` field; the hard cutoff is
+          // enforced via the AbortController in ai.service.ts.
+        });
+        // Raw client kept for image generation (xaiClient.images.generate)
+        this.xaiRawClient = new OpenAI({
+          apiKey: process.env.XAI_API_KEY,
+          baseURL: "https://api.x.ai/v1",
+          timeout: AI_CALL_TIMEOUT_MS,
+        });
+        console.log("[ModelService] xAI (Grok) model initialized");
+      } catch (error) {
+        console.error("[ModelService] Failed to initialize xAI model:", error);
+        this.xaiModel = null;
+        this.xaiRawClient = null;
+      }
+    } else {
+      console.warn("[ModelService] XAI_API_KEY not found, xAI provider unavailable.");
+    }
   }
 
-  public isOpenAIEnabled(): boolean {
-    return this.useOpenAI && !!this.openaiClient;
+  /**
+   * Raw OpenAI-compatible client for xAI — only used for image generation
+   * (images.generate API is not available through BaseChatModel).
+   */
+  public getXAIRawClient(): OpenAI | null {
+    return this.xaiRawClient;
+  }
+
+  /**
+   * Check if a specific provider is enabled and has an initialized model.
+   */
+  public isProviderEnabled(provider: LLMProvider): boolean {
+    switch (provider) {
+      case LLMProvider.OLLAMA:
+        return !!this.ollamaModel;
+      case LLMProvider.GOOGLE:
+        return !!this.googleModel;
+      case LLMProvider.OPENAI:
+        return !!this.openaiModel;
+      case LLMProvider.XAI:
+        return !!this.xaiModel;
+      default:
+        return false;
+    }
+  }
+
+  // Backwards-compatible aliases used by image-generation.service.ts
+  public isXAIEnabled(): boolean {
+    return this.isProviderEnabled(LLMProvider.XAI);
+  }
+
+  public getXAIClient(): OpenAI | null {
+    return this.xaiRawClient;
   }
 
   /**
@@ -132,50 +195,56 @@ class ModelService {
   public getProviderFromModel(model: string): LLMProvider {
     if (model.startsWith("gemini")) return LLMProvider.GOOGLE;
     if (model.startsWith("gpt")) return LLMProvider.OPENAI;
-    return LLMProvider.OLLAMA; // Default to Ollama
+    if (model.startsWith("grok")) return LLMProvider.XAI;
+    return LLMProvider.OLLAMA;
   }
 
   /**
    * Get the appropriate chat model based on parameters.
-   * Creates a new instance for custom configurations, otherwise returns pre-initialized singletons.
+   * Returns BaseChatModel for ALL providers (Ollama, Google, OpenAI, xAI).
    */
   public getChatModel(parameters: AIParameters): BaseChatModel {
     const provider =
       parameters.provider || this.getProviderFromModel(parameters.model);
     const modelName = parameters.model;
 
-    // Check if a custom configuration is needed
-    const isDefaultOllama =
-      provider === LLMProvider.OLLAMA &&
-      modelName === this.defaultModels[LLMProvider.OLLAMA];
-    const isDefaultGoogle =
-      provider === LLMProvider.GOOGLE &&
-      modelName === this.defaultModels[LLMProvider.GOOGLE];
+    // Check if default singleton can be used (no custom params, matching model)
+    const isDefault =
+      modelName === this.defaultModels[provider as keyof DefaultModels];
     const hasCustomParams =
       parameters.temperature !== undefined ||
       parameters.max_tokens !== undefined ||
-      parameters.top_p !== undefined; // Add other params as needed
+      parameters.top_p !== undefined ||
+      parameters.frequency_penalty !== undefined ||
+      parameters.presence_penalty !== undefined;
 
-    const needsCustomInstance =
-      hasCustomParams ||
-      (!isDefaultOllama && !isDefaultGoogle && provider !== LLMProvider.OPENAI);
-
-    if (!needsCustomInstance) {
-      // Try returning pre-initialized default models
-      if (isDefaultOllama && this.ollamaModel) return this.ollamaModel;
-      if (isDefaultGoogle && this.googleModel) return this.googleModel;
-      // Note: OpenAI models are handled differently (not BaseChatModel for direct API use)
+    if (isDefault && !hasCustomParams) {
+      const singleton = this.getDefaultModel(provider);
+      if (singleton) return singleton;
     }
 
-    // If custom or default not available, create a new instance
-    console.log(
-      `[ModelService] Creating custom model instance for ${provider} - ${modelName}`
-    );
+    // Create a custom instance
+    console.log(`[ModelService] Creating custom model instance for ${provider} - ${modelName}`);
     return this.createCustomChatModel(parameters);
   }
 
+  private getDefaultModel(provider: LLMProvider): BaseChatModel | null {
+    switch (provider) {
+      case LLMProvider.OLLAMA:
+        return this.ollamaModel;
+      case LLMProvider.GOOGLE:
+        return this.googleModel;
+      case LLMProvider.OPENAI:
+        return this.openaiModel;
+      case LLMProvider.XAI:
+        return this.xaiModel;
+      default:
+        return null;
+    }
+  }
+
   /**
-   * Creates a specific instance of a chat model.
+   * Creates a specific instance of a chat model with custom parameters.
    */
   private createCustomChatModel(parameters: AIParameters): BaseChatModel {
     const provider =
@@ -185,70 +254,111 @@ class ModelService {
     try {
       switch (provider) {
         case LLMProvider.OLLAMA:
-          // @ts-ignore
-          return new Ollama({
+          return new ChatOllama({
             baseUrl: process.env.OLLAMA_BASE_URL || "http://localhost:11434",
             model: modelName,
             temperature: parameters.temperature,
-            // Add other Ollama params if needed
           });
+
         case LLMProvider.GOOGLE:
           if (!process.env.GOOGLE_API_KEY) {
-            throw new Error(
-              "Google API Key not found for custom Google model."
-            );
+            throw new Error("Google API Key not found for custom Google model.");
           }
           return new ChatGoogleGenerativeAI({
             apiKey: process.env.GOOGLE_API_KEY,
-            modelName: modelName,
+            model: modelName,
             temperature: parameters.temperature,
             maxOutputTokens: parameters.max_tokens,
             topP: parameters.top_p,
+            maxRetries: 2,
           });
-        // case LLMProvider.OPENAI: // OpenAI handled via client, not BaseChatModel directly here
-        //     throw new Error("OpenAI models accessed via getOpenAIClient, not getChatModel.");
+
+        case LLMProvider.OPENAI:
+          if (!process.env.OPENAI_API_KEY) {
+            throw new Error("OpenAI API Key not found for custom OpenAI model.");
+          }
+          return new ChatOpenAI({
+            apiKey: process.env.OPENAI_API_KEY,
+            model: modelName,
+            temperature: parameters.temperature,
+            maxTokens: parameters.max_tokens,
+            topP: parameters.top_p,
+            frequencyPenalty: parameters.frequency_penalty,
+            presencePenalty: parameters.presence_penalty,
+            stop: parameters.stop_sequences,
+            timeout: AI_CALL_TIMEOUT_MS,
+            maxRetries: 2,
+          });
+
+        case LLMProvider.XAI:
+          if (!process.env.XAI_API_KEY) {
+            throw new Error("XAI_API_KEY not found for custom xAI model.");
+          }
+          return new ChatXAI({
+            apiKey: process.env.XAI_API_KEY,
+            model: modelName,
+            temperature: parameters.temperature,
+            maxTokens: parameters.max_tokens,
+            maxRetries: 2,
+          });
+
         default:
           console.warn(
-            `[ModelService] Unsupported provider for custom model: ${provider}. Falling back to default Ollama.`
+            `[ModelService] Unsupported provider: ${provider}.`
           );
-          // @ts-ignore
-          return (
-            this.ollamaModel ||
-            new Ollama({
-              // Return singleton or create new default
-              baseUrl: process.env.OLLAMA_BASE_URL || "http://localhost:11434",
-              model: this.defaultModels[LLMProvider.OLLAMA],
-              temperature: 0.7,
-            })
-          );
+          if (process.env.DISABLE_OLLAMA !== "true" && this.ollamaModel) {
+            console.warn("[ModelService] Falling back to Ollama.");
+            return this.ollamaModel;
+          }
+          if (this.xaiModel) {
+            console.warn("[ModelService] Falling back to xAI.");
+            return this.xaiModel;
+          }
+          if (this.googleModel) {
+            console.warn("[ModelService] Falling back to Google.");
+            return this.googleModel;
+          }
+          throw new Error(`[ModelService] No model available for provider: ${provider}`);
       }
     } catch (error) {
       console.error(
         `[ModelService] Error creating custom ${provider} model ${modelName}:`,
         error
       );
-      // Fallback strategy: Try default singleton of the *other* provider if available
+      // Fallback chain: try any available provider
       if (provider === LLMProvider.OLLAMA && this.googleModel) {
         console.warn("[ModelService] Falling back to default Google model.");
         return this.googleModel;
       }
-      if (provider === LLMProvider.GOOGLE && this.ollamaModel) {
-        console.warn("[ModelService] Falling back to default Ollama model.");
-        return this.ollamaModel;
+      if (provider === LLMProvider.OLLAMA && this.xaiModel) {
+        console.warn("[ModelService] Falling back to default xAI model.");
+        return this.xaiModel;
       }
-      // Final fallback: create default Ollama
-      console.error(
-        "[ModelService] Critical error: No models available. Creating fallback Ollama."
-      );
-      // @ts-ignore
-      return new Ollama({
-        baseUrl: process.env.OLLAMA_BASE_URL || "http://localhost:11434",
-        model: this.defaultModels[LLMProvider.OLLAMA],
-        temperature: 0.7,
-      });
+      if (provider !== LLMProvider.OLLAMA) {
+        if (process.env.DISABLE_OLLAMA !== "true" && this.ollamaModel) {
+          console.warn("[ModelService] Falling back to default Ollama model.");
+          return this.ollamaModel;
+        }
+        if (this.xaiModel && provider !== LLMProvider.XAI) {
+          console.warn("[ModelService] Falling back to default xAI model.");
+          return this.xaiModel;
+        }
+        if (this.googleModel && provider !== LLMProvider.GOOGLE) {
+          console.warn("[ModelService] Falling back to default Google model.");
+          return this.googleModel;
+        }
+      }
+      if (process.env.DISABLE_OLLAMA !== "true") {
+        console.error("[ModelService] Critical: Creating fallback Ollama.");
+        return new ChatOllama({
+          baseUrl: process.env.OLLAMA_BASE_URL || "http://localhost:11434",
+          model: this.defaultModels[LLMProvider.OLLAMA],
+          temperature: 0.7,
+        });
+      }
+      throw new Error("[ModelService] Critical: No models available and Ollama is disabled.");
     }
   }
 }
 
-// Export a singleton instance
 export const modelService = new ModelService();

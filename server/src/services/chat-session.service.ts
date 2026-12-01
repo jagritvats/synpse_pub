@@ -11,6 +11,32 @@ import {
 class ChatSessionManager {
   // In-memory storage for sessions - in production this would use a database
   private sessions: Map<string, ChatSession> = new Map();
+  private sessionLastAccess: Map<string, number> = new Map();
+  private static readonly SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+  constructor() {
+    // Evict idle sessions every 15 minutes
+    setInterval(() => this.evictIdleSessions(), 15 * 60 * 1000);
+  }
+
+  private touchSession(sessionId: string): void {
+    this.sessionLastAccess.set(sessionId, Date.now());
+  }
+
+  private evictIdleSessions(): void {
+    const now = Date.now();
+    let evicted = 0;
+    for (const [id, lastAccess] of this.sessionLastAccess.entries()) {
+      if (now - lastAccess > ChatSessionManager.SESSION_TTL_MS) {
+        this.sessions.delete(id);
+        this.sessionLastAccess.delete(id);
+        evicted++;
+      }
+    }
+    if (evicted > 0) {
+      console.log(`[ChatSessionManager] Evicted ${evicted} idle sessions. Active: ${this.sessions.size}`);
+    }
+  }
 
   /**
    * @deprecated Session creation should be handled by SessionService for persistence.
@@ -29,7 +55,9 @@ class ChatSessionManager {
    * Get a session by ID
    */
   getSession(sessionId: string): ChatSession | undefined {
-    return this.sessions.get(sessionId);
+    const session = this.sessions.get(sessionId);
+    if (session) this.touchSession(sessionId);
+    return session;
   }
 
   /**
@@ -116,6 +144,7 @@ class ChatSessionManager {
    * Delete a session
    */
   deleteSession(sessionId: string): boolean {
+    this.sessionLastAccess.delete(sessionId);
     return this.sessions.delete(sessionId);
   }
 
@@ -151,7 +180,7 @@ class ChatSessionManager {
         chatHistory: [], // Ensure history starts empty
       });
       this.sessions.set(sessionId, session);
-      // console.log(`Initialized chat state for session: ${sessionId}`); // Reduce noise
+      this.touchSession(sessionId);
     }
   }
 
@@ -159,6 +188,7 @@ class ChatSessionManager {
    * Ends a chat session by removing its state from memory.
    */
   endSession(sessionId: string): boolean {
+    this.sessionLastAccess.delete(sessionId);
     const deleted = this.sessions.delete(sessionId);
     if (deleted) {
       console.log(`Ended chat state for session: ${sessionId}`);

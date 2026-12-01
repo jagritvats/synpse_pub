@@ -5,24 +5,6 @@ import { loggerFactory } from "../utils/logger.service";
 const logger = loggerFactory.getLogger("UserController");
 const router = Router();
 
-// Keep the mock types for now, but don't use the mock database
-interface UserPreferences {
-  theme?: "light" | "dark" | "system";
-  notifications?: boolean;
-  aiModel?: string;
-  contextSettings?: {
-    includeTimeContext?: boolean;
-    includeWeatherContext?: boolean;
-    includeLocationContext?: boolean;
-  };
-}
-
-interface SocialConnection {
-  platform: string;
-  username: string;
-  connected: boolean;
-  lastSynced?: string;
-}
 
 /**
  * @route   GET /api/users/profile
@@ -109,61 +91,122 @@ router.put("/profile", authMiddleware, async (req: Request, res: Response) => {
  * @desc    Update user preferences
  * @access  Private
  */
-router.put("/preferences", authMiddleware, (req: Request, res: Response) => {
-  const userId = req.user.id;
-  const { theme, notifications, aiModel, contextSettings } = req.body;
+router.put(
+  "/preferences",
+  authMiddleware,
+  async (req: Request, res: Response) => {
+    const userId = req.user.id;
+    const { theme, notifications, aiModel, contextSettings } = req.body;
 
-  if (!users[userId]) {
-    return res.status(404).json({ message: "User not found" });
+    try {
+      const user = await userService.findUserById(userId);
+      if (!user) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      // Build preferences update via UserState
+      const { userStateService } = await import(
+        "../services/user-state.service"
+      );
+      const userState = await userStateService.getOrCreateUserState(userId);
+
+      const preferences: any = userState.preferences || {};
+      if (theme) preferences.theme = theme;
+      if (notifications !== undefined) preferences.notifications = notifications;
+      if (aiModel) preferences.aiModel = aiModel;
+      if (contextSettings) {
+        preferences.contextSettings = {
+          ...preferences.contextSettings,
+          ...contextSettings,
+        };
+      }
+      if (req.body.aiSocialInvolvement) {
+        const valid = ["off", "passive", "active"];
+        if (valid.includes(req.body.aiSocialInvolvement)) {
+          preferences.aiSocialInvolvement = req.body.aiSocialInvolvement;
+        }
+      }
+      if (req.body.age !== undefined) preferences.age = req.body.age;
+      if (req.body.bio !== undefined) preferences.bio = req.body.bio;
+      if (req.body.includeNameInPrompt !== undefined) preferences.includeNameInPrompt = !!req.body.includeNameInPrompt;
+
+      userState.preferences = preferences;
+
+      if (req.body.userDemographics && typeof req.body.userDemographics === "object") {
+        const ALLOWED_AGE_RANGES = ["under-18", "18-24", "25-34", "35-44", "45-54", "55-64", "65+"];
+        const ALLOWED_GENDERS = ["male", "female", "non-binary", "prefer-not-to-say"];
+        const ALLOWED_TONES = ["casual", "warm", "formal"];
+
+        const demoIn = req.body.userDemographics;
+        const merged = { ...(userState.userDemographics || {}) } as Record<string, string | undefined>;
+
+        if (demoIn.ageRange === null) merged.ageRange = undefined;
+        else if (ALLOWED_AGE_RANGES.includes(demoIn.ageRange)) merged.ageRange = demoIn.ageRange;
+
+        if (demoIn.gender === null) merged.gender = undefined;
+        else if (ALLOWED_GENDERS.includes(demoIn.gender)) merged.gender = demoIn.gender;
+
+        if (demoIn.tonePreference === null) merged.tonePreference = undefined;
+        else if (ALLOWED_TONES.includes(demoIn.tonePreference)) merged.tonePreference = demoIn.tonePreference;
+
+        const hasAny = merged.ageRange || merged.gender || merged.tonePreference;
+        userState.userDemographics = hasAny ? (merged as any) : undefined;
+      }
+
+      await userState.save();
+
+      res.json({ ...preferences, userDemographics: userState.userDemographics });
+    } catch (error) {
+      logger.error(`Error updating preferences for ${userId}:`, error);
+      res.status(500).json({
+        message: "Failed to update preferences",
+        error: (error as Error).message,
+      });
+    }
   }
-
-  // Initialize preferences if not exists
-  if (!users[userId].preferences) {
-    users[userId].preferences = {};
-  }
-
-  // Update preferences
-  if (theme) {
-    users[userId].preferences!.theme = theme;
-  }
-
-  if (notifications !== undefined) {
-    users[userId].preferences!.notifications = notifications;
-  }
-
-  if (aiModel) {
-    users[userId].preferences!.aiModel = aiModel;
-  }
-
-  if (contextSettings) {
-    users[userId].preferences!.contextSettings = {
-      ...users[userId].preferences!.contextSettings,
-      ...contextSettings,
-    };
-  }
-
-  res.json(users[userId].preferences);
-});
+);
 
 /**
  * @route   PUT /api/users/interests
  * @desc    Update user interests
  * @access  Private
  */
-router.put("/interests", authMiddleware, (req: Request, res: Response) => {
-  const userId = req.user.id;
-  const { interests } = req.body;
+router.put(
+  "/interests",
+  authMiddleware,
+  async (req: Request, res: Response) => {
+    const userId = req.user.id;
+    const { interests } = req.body;
 
-  if (!users[userId]) {
-    return res.status(404).json({ message: "User not found" });
+    try {
+      const user = await userService.findUserById(userId);
+      if (!user) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      if (!Array.isArray(interests)) {
+        return res
+          .status(400)
+          .json({ message: "Interests must be an array" });
+      }
+
+      const { userStateService } = await import(
+        "../services/user-state.service"
+      );
+      const userState = await userStateService.getOrCreateUserState(userId);
+      userState.interests = interests;
+      await userState.save();
+
+      res.json({ interests: userState.interests || [] });
+    } catch (error) {
+      logger.error(`Error updating interests for ${userId}:`, error);
+      res.status(500).json({
+        message: "Failed to update interests",
+        error: (error as Error).message,
+      });
+    }
   }
-
-  if (Array.isArray(interests)) {
-    users[userId].interests = interests;
-  }
-
-  res.json({ interests: users[userId].interests || [] });
-});
+);
 
 /**
  * @route   POST /api/users/social-connections
@@ -173,13 +216,9 @@ router.put("/interests", authMiddleware, (req: Request, res: Response) => {
 router.post(
   "/social-connections",
   authMiddleware,
-  (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const userId = req.user.id;
     const { platform, username } = req.body;
-
-    if (!users[userId]) {
-      return res.status(404).json({ message: "User not found" });
-    }
 
     if (!platform || !username) {
       return res
@@ -187,32 +226,49 @@ router.post(
         .json({ message: "Platform and username are required" });
     }
 
-    // Initialize social connections if not exists
-    if (!users[userId].socialConnections) {
-      users[userId].socialConnections = [];
+    try {
+      const user = await userService.findUserById(userId);
+      if (!user) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      const { userStateService } = await import(
+        "../services/user-state.service"
+      );
+      const userState = await userStateService.getOrCreateUserState(userId);
+
+      const integrations: any[] = userState.integrations || [];
+      const existingIndex = integrations.findIndex(
+        (conn: any) => conn.platform === platform
+      );
+
+      const connection = {
+        platform,
+        username,
+        connected: true,
+        lastSynced: new Date().toISOString(),
+      };
+
+      if (existingIndex >= 0) {
+        integrations[existingIndex] = connection;
+      } else {
+        integrations.push(connection);
+      }
+
+      userState.integrations = integrations;
+      await userState.save();
+
+      res.json(connection);
+    } catch (error) {
+      logger.error(
+        `Error updating social connections for ${userId}:`,
+        error
+      );
+      res.status(500).json({
+        message: "Failed to update social connection",
+        error: (error as Error).message,
+      });
     }
-
-    // Check if connection already exists
-    const existingIndex = users[userId].socialConnections!.findIndex(
-      (conn) => conn.platform === platform
-    );
-
-    const connection: SocialConnection = {
-      platform,
-      username,
-      connected: true,
-      lastSynced: new Date().toISOString(),
-    };
-
-    if (existingIndex >= 0) {
-      // Update existing connection
-      users[userId].socialConnections![existingIndex] = connection;
-    } else {
-      // Add new connection
-      users[userId].socialConnections!.push(connection);
-    }
-
-    res.json(connection);
   }
 );
 
@@ -224,20 +280,38 @@ router.post(
 router.delete(
   "/social-connections/:platform",
   authMiddleware,
-  (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const userId = req.user.id;
     const { platform } = req.params;
 
-    if (!users[userId] || !users[userId].socialConnections) {
-      return res.status(404).json({ message: "User or connection not found" });
+    try {
+      const user = await userService.findUserById(userId);
+      if (!user) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      const { userStateService } = await import(
+        "../services/user-state.service"
+      );
+      const userState = await userStateService.getOrCreateUserState(userId);
+
+      const integrations: any[] = userState.integrations || [];
+      userState.integrations = integrations.filter(
+        (conn: any) => conn.platform !== platform
+      );
+      await userState.save();
+
+      res.status(204).end();
+    } catch (error) {
+      logger.error(
+        `Error removing social connection for ${userId}:`,
+        error
+      );
+      res.status(500).json({
+        message: "Failed to remove social connection",
+        error: (error as Error).message,
+      });
     }
-
-    // Filter out the connection
-    users[userId].socialConnections = users[userId].socialConnections!.filter(
-      (conn) => conn.platform !== platform
-    );
-
-    res.status(204).end();
   }
 );
 

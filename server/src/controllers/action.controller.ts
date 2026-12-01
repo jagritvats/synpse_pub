@@ -1,5 +1,5 @@
-import { Request, Response, Router } from "express";import { actionManager, Action } from "../services/action-manager.service"; // Assuming service path
-import { authMiddleware } from "../middlewares/auth.middleware"; // Optional auth needed for suggest
+import { Request, Response, Router } from "express";
+import { actionManager, Action } from "../services/action-manager.service";
 
 const router = Router();
 
@@ -118,12 +118,18 @@ class ActionController {
           .json({ success: false, message: `Action with ID ${id} not found` });
         return;
       }
-      const result = await actionManager.executeAction(id, parameters);
+      const result = await actionManager.executeAction(id, parameters, {
+        userId: req.user?.id,
+      });
       res.json({ success: true, actionId: id, result });
     } catch (error) {
       console.error(`Error executing action ${req.params.id}:`, error);
+      const statusCode =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: number }).status) || 500
+          : 500;
       res
-        .status(500)
+        .status(statusCode)
         .json({
           success: false,
           message: `Error executing action ${req.params.id}`,
@@ -134,8 +140,7 @@ class ActionController {
 
   // POST /suggest
   async getSuggestedActions(req: Request, res: Response): Promise<void> {
-    // Assuming userId might come from auth middleware or body
-    const userId = req.user?.id || req.body.userId;
+    const userId = req.user?.id;
     const { input } = req.body;
 
     if (!userId || !input) {
@@ -143,7 +148,7 @@ class ActionController {
         .status(400)
         .json({
           success: false,
-          message: "Missing required parameters: userId and input are required",
+          message: "Missing required parameters: authenticated user and input are required",
         });
       return;
     }
@@ -189,12 +194,6 @@ router.get(
 );
 router.get("/:id", controller.getActionById.bind(controller));
 router.post("/:id/execute", controller.executeAction.bind(controller));
-// Apply auth middleware specifically for suggestion route if needed
-// If userId always comes from body, auth might not be strictly necessary here
-router.post(
-  "/suggest",
-  authMiddleware,
-  controller.getSuggestedActions.bind(controller)
-);
+router.post("/suggest", controller.getSuggestedActions.bind(controller));
 
 export default router;

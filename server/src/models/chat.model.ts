@@ -12,6 +12,18 @@ export enum MessageStatus {
   ERROR = "error",
 }
 
+export interface ImageAttachment {
+  id: string;
+  type: "image";
+  url: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  thumbnailUrl?: string;
+  source: "user_upload" | "ai_generated";
+  generationPrompt?: string;
+}
+
 export interface ChatMessage {
   id: string;
   sessionId: string;
@@ -20,7 +32,10 @@ export interface ChatMessage {
   timestamp: string;
   status: MessageStatus;
   metadata?: Record<string, any>;
+  attachments?: ImageAttachment[];
   isDeleted?: boolean;
+  folderId?: string | null;
+  parentMessageId?: string;
 }
 
 export interface ChatSession {
@@ -54,7 +69,10 @@ export class ChatMessageModel implements ChatMessage {
   timestamp: string;
   status: MessageStatus;
   metadata?: Record<string, any>;
+  attachments?: ImageAttachment[];
   isDeleted?: boolean;
+  folderId?: string | null;
+  parentMessageId?: string;
 
   constructor(data: Partial<ChatMessage>) {
     this.id = data.id || uuidv4();
@@ -64,7 +82,10 @@ export class ChatMessageModel implements ChatMessage {
     this.timestamp = data.timestamp || new Date().toISOString();
     this.status = data.status || MessageStatus.PENDING;
     this.metadata = data.metadata || {};
+    this.attachments = data.attachments;
     this.isDeleted = data.isDeleted || false;
+    this.folderId = data.folderId ?? null;
+    this.parentMessageId = data.parentMessageId;
   }
 }
 

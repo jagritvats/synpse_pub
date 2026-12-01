@@ -1,10 +1,7 @@
 import { Request, Response, Router } from "express";
-import {
-  aiService,
-  AIParameters,
-  LLMProvider,
-} from "../../services/ai.service";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+import { aiService } from "../../services/ai.service";
+import { AIParameters, LLMProvider } from "../../services/model.service";
+
 
 /**
  * Controller for managing AI model parameters
@@ -22,7 +19,7 @@ class AIParametersController {
         return;
       }
 
-      const parameters = aiService.getUserParameters(userId);
+      const parameters = aiService.getParameters(userId);
 
       res.status(200).json({
         success: true,
@@ -64,8 +61,8 @@ class AIParametersController {
       }
 
       if (
-        parameters.maxTokens !== undefined &&
-        (parameters.maxTokens < 1 || parameters.maxTokens > 8192)
+        parameters.max_tokens !== undefined &&
+        (parameters.max_tokens < 1 || parameters.max_tokens > 8192)
       ) {
         res.status(400).json({
           success: false,
@@ -75,8 +72,8 @@ class AIParametersController {
       }
 
       if (
-        parameters.topP !== undefined &&
-        (parameters.topP < 0 || parameters.topP > 1)
+        parameters.top_p !== undefined &&
+        (parameters.top_p < 0 || parameters.top_p > 1)
       ) {
         res.status(400).json({
           success: false,
@@ -86,7 +83,7 @@ class AIParametersController {
       }
 
       // Update parameters
-      const updatedParameters = aiService.setUserParameters(userId, parameters);
+      const updatedParameters = aiService.setParameters(userId, parameters);
 
       res.status(200).json({
         success: true,
@@ -145,12 +142,34 @@ class AIParametersController {
           },
           { id: "gpt-4", name: "GPT-4", description: "OpenAI's GPT-4 model" },
         ],
+        [LLMProvider.XAI]: [
+          {
+            id: "grok-4-1-fast-reasoning",
+            name: "Grok 4.1 Fast (Reasoning)",
+            description: "xAI's fast reasoning model",
+          },
+          {
+            id: "grok-4-1-fast-non-reasoning",
+            name: "Grok 4.1 Fast (Non-Reasoning)",
+            description: "xAI's fast non-reasoning model",
+          },
+          {
+            id: "grok-4.20-0309-reasoning",
+            name: "Grok 4.20 Reasoning",
+            description: "xAI's flagship reasoning model ($2/$6 per M tokens)",
+          },
+          {
+            id: "grok-4.20-0309-non-reasoning",
+            name: "Grok 4.20 Non-Reasoning",
+            description: "xAI's flagship non-reasoning model",
+          },
+        ],
       };
 
       // Check for actually available Ollama models if possible
       try {
         // Get default config to find Ollama endpoint
-        const defaultConfig = aiService.getUserParameters("default");
+        const defaultConfig = aiService.getParameters("default");
 
         if (
           defaultConfig.provider === LLMProvider.OLLAMA &&
@@ -202,8 +221,8 @@ const controller = new AIParametersController();
 const router = Router();
 
 // Define routes
-router.get("/", authMiddleware, controller.getParameters.bind(controller));
-router.post("/", authMiddleware, controller.setParameters.bind(controller));
+router.get("/", controller.getParameters.bind(controller));
+router.post("/", controller.setParameters.bind(controller));
 router.get("/models", controller.getAvailableModels.bind(controller));
 
 // Export the router as default

@@ -1,7 +1,6 @@
 import { Request, Response, Router } from "express";
 import { schedulerService } from "../../services/scheduler.service";
-import { validateRequest } from "../../middlewares/auth.middleware";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+
 
 /**
  * Controller for task scheduling operations
@@ -37,7 +36,7 @@ class SchedulerController {
       filters.dueAfter = req.query.dueAfter as string;
     }
 
-    const tasks = schedulerService.getUserTasks(
+    const tasks = await schedulerService.getUserTasks(
       userId,
       Object.keys(filters).length > 0 ? filters : undefined
     );
@@ -56,22 +55,21 @@ class SchedulerController {
       return;
     }
 
-    // Validate request body
-    const validationError = validateRequest(req.body, [
-      { field: "title", type: "string", required: true },
-      { field: "description", type: "string", required: true },
-      { field: "dueDate", type: "string", required: true },
-      {
-        field: "priority",
-        type: "string",
-        required: false,
-        allowedValues: ["high", "medium", "low"],
-      },
-      { field: "recurringPattern", type: "string", required: false },
-    ]);
-
-    if (validationError) {
-      res.status(400).json({ error: validationError });
+    // Validate required fields
+    if (!req.body.title || typeof req.body.title !== 'string') {
+      res.status(400).json({ error: "title is required and must be a string" });
+      return;
+    }
+    if (!req.body.description || typeof req.body.description !== 'string') {
+      res.status(400).json({ error: "description is required and must be a string" });
+      return;
+    }
+    if (!req.body.dueDate || typeof req.body.dueDate !== 'string') {
+      res.status(400).json({ error: "dueDate is required and must be a string" });
+      return;
+    }
+    if (req.body.priority && !["high", "medium", "low"].includes(req.body.priority)) {
+      res.status(400).json({ error: "priority must be one of: high, medium, low" });
       return;
     }
 
@@ -83,7 +81,7 @@ class SchedulerController {
       return;
     }
 
-    const task = schedulerService.createTask(userId, {
+    const task = await schedulerService.createTask(userId, {
       title: req.body.title,
       description: req.body.description,
       dueDate: req.body.dueDate,
@@ -107,7 +105,7 @@ class SchedulerController {
       return;
     }
 
-    const task = schedulerService.getTask(taskId);
+    const task = await schedulerService.getTask(taskId);
 
     if (!task) {
       res.status(404).json({ error: "Task not found" });
@@ -136,7 +134,7 @@ class SchedulerController {
     }
 
     // Check if task exists and belongs to the user
-    const existingTask = schedulerService.getTask(taskId);
+    const existingTask = await schedulerService.getTask(taskId);
 
     if (!existingTask) {
       res.status(404).json({ error: "Task not found" });
@@ -178,7 +176,7 @@ class SchedulerController {
       return;
     }
 
-    const updatedTask = schedulerService.updateTask(taskId, req.body);
+    const updatedTask = await schedulerService.updateTask(taskId, req.body);
 
     if (!updatedTask) {
       res.status(500).json({ error: "Failed to update task" });
@@ -201,7 +199,7 @@ class SchedulerController {
     }
 
     // Check if task exists and belongs to the user
-    const existingTask = schedulerService.getTask(taskId);
+    const existingTask = await schedulerService.getTask(taskId);
 
     if (!existingTask) {
       res.status(404).json({ error: "Task not found" });
@@ -213,7 +211,7 @@ class SchedulerController {
       return;
     }
 
-    const success = schedulerService.deleteTask(taskId);
+    const success = await schedulerService.deleteTask(taskId);
 
     if (!success) {
       res.status(500).json({ error: "Failed to delete task" });
@@ -236,7 +234,7 @@ class SchedulerController {
     }
 
     // Check if task exists and belongs to the user
-    const existingTask = schedulerService.getTask(taskId);
+    const existingTask = await schedulerService.getTask(taskId);
 
     if (!existingTask) {
       res.status(404).json({ error: "Task not found" });
@@ -248,7 +246,7 @@ class SchedulerController {
       return;
     }
 
-    const updatedTask = schedulerService.completeTask(taskId);
+    const updatedTask = await schedulerService.completeTask(taskId);
 
     if (!updatedTask) {
       res.status(500).json({ error: "Failed to complete task" });
@@ -291,7 +289,7 @@ const controller = new SchedulerController();
 
 // Create and configure the router
 const router = Router();
-router.use(authMiddleware);
+// Auth applied at mount level in index.ts
 
 // Define routes
 router.get("/tasks", controller.getUserTasks.bind(controller));

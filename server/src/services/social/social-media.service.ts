@@ -1,7 +1,5 @@
 import {
-  MemorySource,
   MemoryType,
-  MemoryImportance,
 } from "../../models/memory.model";
 import { memoryService } from "../memory.service";
 import { aiService } from "../ai.service";
@@ -143,31 +141,30 @@ class SocialMediaService {
     `;
 
     try {
-      const response = await aiService.generateResponse(prompt);
+      const response = await aiService.generateResponse(
+        [{ role: "user", content: prompt }],
+        aiService.getParameters()
+      );
 
       // Parse the response and create memories
-      response.text
+      const lines = response.text
         .split("\n")
-        .filter((line) => line.trim().length > 0)
-        .forEach((content) => {
-          memoryService.createMemory({
+        .filter((line: any) => line.trim().length > 0);
+      for (const content of lines) {
+          await memoryService.addMemory(
             userId,
-            type: MemoryType.MEDIUM_TERM,
-            content: content.trim(),
-            source: MemorySource.SOCIAL_MEDIA,
-            importance: MemoryImportance.MEDIUM,
-            // Medium-term memories expire in 30 days
-            expires: new Date(
-              Date.now() + 30 * 24 * 60 * 60 * 1000
-            ).toISOString(),
-            metadata: {
+            content.trim(),
+            MemoryType.MEDIUM_TERM,
+            "social_media",
+            {
               platform,
               extractedFrom: "social_posts",
-              postIds: posts.map((post) => post.id),
+              postIds: posts.map((post: any) => post.id),
               extractionDate: new Date().toISOString(),
             },
-          });
-        });
+            5
+          );
+      }
     } catch (error) {
       console.error("Error extracting memories from social posts:", error);
     }
@@ -181,11 +178,11 @@ class SocialMediaService {
     platform?: string
   ): Promise<string> {
     // Get all memories from social media
-    const memories = memoryService
-      .getUserMemories(userId)
+    const allMemories = await memoryService.getUserMemories(userId);
+    const memories = allMemories
       .filter(
-        (memory) =>
-          memory.source === MemorySource.SOCIAL_MEDIA &&
+        (memory: any) =>
+          memory.source === "social_media" &&
           (!platform || memory.metadata?.platform === platform)
       );
 
@@ -195,22 +192,25 @@ class SocialMediaService {
         : "No information available from social media.";
     }
 
-    const memoryContent = memories.map((m) => m.content).join("\n");
+    const memoryContent = memories.map((m: any) => m.content).join("\n");
 
     // Generate a summary using AI
     const prompt = `
       Generate a brief summary of this user's social media activity and interests
       based on the following extracted information. Focus on key themes, interests,
       and patterns. Keep it concise (2-3 sentences).
-      
+
       Extracted information:
       ${memoryContent}
-      
+
       Summary:
     `;
 
     try {
-      const response = await aiService.generateResponse(prompt);
+      const response = await aiService.generateResponse(
+        [{ role: "user", content: prompt }],
+        aiService.getParameters()
+      );
       return response.text.trim();
     } catch (error) {
       console.error("Error generating social summary:", error);
@@ -227,15 +227,15 @@ class SocialMediaService {
     context: string
   ): Promise<string[]> {
     // Get social media memories
-    const socialMemories = memoryService
-      .getUserMemories(userId)
-      .filter((memory) => memory.source === MemorySource.SOCIAL_MEDIA);
+    const allSocialMemories = await memoryService.getUserMemories(userId);
+    const socialMemories = allSocialMemories
+      .filter((memory: any) => memory.source === "social_media");
 
     if (socialMemories.length === 0) {
       return [];
     }
 
-    const memoryContent = socialMemories.map((m) => m.content).join("\n");
+    const memoryContent = socialMemories.map((m: any) => m.content).join("\n");
 
     // Use AI to find non-obvious connections
     const prompt = `
@@ -253,11 +253,14 @@ class SocialMediaService {
     `;
 
     try {
-      const response = await aiService.generateResponse(prompt);
+      const response = await aiService.generateResponse(
+        [{ role: "user", content: prompt }],
+        aiService.getParameters()
+      );
       return response.text
         .split("\n")
-        .filter((line) => line.trim().length > 0)
-        .map((line) => line.trim());
+        .filter((line: any) => line.trim().length > 0)
+        .map((line: any) => line.trim());
     } catch (error) {
       console.error("Error finding serendipitous connections:", error);
       return [];

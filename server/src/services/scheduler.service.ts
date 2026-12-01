@@ -1,40 +1,46 @@
-import { v4 as uuidv4 } from "uuid";import { aiService } from "./ai.service";
+import { v4 as uuidv4 } from "uuid";
+import { aiService } from "./ai.service";
 import { memoryService } from "./memory.service";
 import { contextService } from "./context.service";
-
-/**
- * Interface for scheduled tasks
- */
-interface ScheduledTask {
-  id: string;
-  userId: string;
-  title: string;
-  description: string;
-  dueDate: string; // ISO string
-  priority: "high" | "medium" | "low";
-  status: "pending" | "completed" | "cancelled";
-  recurringPattern?: string; // cron-like pattern
-  createdAt: string;
-  updatedAt: string;
-  completedAt?: string;
-  metadata?: Record<string, any>;
-}
+import { userStateService } from "./user-state.service";
+import {
+  ScheduledTask,
+  IScheduledTask,
+} from "../models/scheduled-task.model";
 
 /**
  * Service for scheduling and managing tasks
- * Based on NestJS implementation: ../server/src/modules/scheduler/scheduler.service.ts
+ * Persisted in MongoDB via the ScheduledTask model
  */
 class SchedulerService {
-  // In-memory storage for tasks
-  private tasks: Map<string, ScheduledTask> = new Map();
-
-  // Timeout IDs for task reminders
+  // Runtime-only: timeout references for task reminders (not persisted)
   private taskTimers: Map<string, NodeJS.Timeout> = new Map();
+
+  /**
+   * Restore pending task timers from DB on startup
+   */
+  async init(): Promise<void> {
+    try {
+      const pendingTasks = await ScheduledTask.find({
+        status: "pending",
+        dueDate: { $gt: new Date() },
+      });
+
+      for (const task of pendingTasks) {
+        this.scheduleTaskReminder(task as any);
+      }
+      console.log(
+        `Scheduler service initialized — restored ${pendingTasks.length} task timers`
+      );
+    } catch (error) {
+      console.error("Scheduler init error:", error);
+    }
+  }
 
   /**
    * Create a new scheduled task
    */
-  createTask(
+  async createTask(
     userId: string,
     taskData: {
       title: string;
@@ -44,33 +50,27 @@ class SchedulerService {
       recurringPattern?: string;
       metadata?: Record<string, any>;
     }
-  ): ScheduledTask {
-    const now = new Date().toISOString();
-
-    const task: ScheduledTask = {
-      id: uuidv4(),
+  ): Promise<IScheduledTask> {
+    const task = await ScheduledTask.create({
+      _id: uuidv4(),
       userId,
       title: taskData.title,
       description: taskData.description,
-      dueDate: taskData.dueDate,
+      dueDate: new Date(taskData.dueDate),
       priority: taskData.priority || "medium",
       status: "pending",
       recurringPattern: taskData.recurringPattern,
-      createdAt: now,
-      updatedAt: now,
       metadata: taskData.metadata || {},
-    };
+    });
 
-    this.tasks.set(task.id, task);
     this.scheduleTaskReminder(task);
-
     return task;
   }
 
   /**
    * Get all tasks for a user
    */
-  getUserTasks(
+  async getUserTasks(
     userId: string,
     filters?: {
       status?: "pending" | "completed" | "cancelled";
@@ -78,91 +78,61 @@ class SchedulerService {
       dueBefore?: string;
       dueAfter?: string;
     }
-  ): ScheduledTask[] {
-    const tasks = Array.from(this.tasks.values()).filter(
-      (task) => task.userId === userId
-    );
+  ): Promise<IScheduledTask[]> {
+    const query: any = { userId };
 
-    // Apply filters if provided
-    if (filters) {
-      return tasks.filter((task) => {
-        if (filters.status && task.status !== filters.status) {
-          return false;
-        }
-
-        if (filters.priority && task.priority !== filters.priority) {
-          return false;
-        }
-
-        if (
-          filters.dueBefore &&
-          new Date(task.dueDate) > new Date(filters.dueBefore)
-        ) {
-          return false;
-        }
-
-        if (
-          filters.dueAfter &&
-          new Date(task.dueDate) < new Date(filters.dueAfter)
-        ) {
-          return false;
-        }
-
-        return true;
-      });
+    if (filters?.status) query.status = filters.status;
+    if (filters?.priority) query.priority = filters.priority;
+    if (filters?.dueBefore || filters?.dueAfter) {
+      query.dueDate = {};
+      if (filters.dueBefore)
+        query.dueDate.$lte = new Date(filters.dueBefore);
+      if (filters.dueAfter)
+        query.dueDate.$gte = new Date(filters.dueAfter);
     }
 
-    return tasks;
+    return ScheduledTask.find(query).sort({ dueDate: 1 });
   }
 
   /**
    * Get task by ID
    */
-  getTask(taskId: string): ScheduledTask | undefined {
-    return this.tasks.get(taskId);
+  async getTask(taskId: string): Promise<IScheduledTask | null> {
+    return ScheduledTask.findById(taskId);
   }
 
   /**
    * Update an existing task
    */
-  updateTask(
+  async updateTask(
     taskId: string,
     updates: Partial<
-      Omit<
-        ScheduledTask,
-        "id" | "userId" | "createdAt" | "updatedAt" | "completedAt"
-      >
+      Omit<IScheduledTask, "_id" | "userId" | "createdAt" | "updatedAt">
     >
-  ): ScheduledTask | null {
-    const task = this.tasks.get(taskId);
-    if (!task) {
-      return null;
-    }
+  ): Promise<IScheduledTask | null> {
+    const task = await ScheduledTask.findById(taskId);
+    if (!task) return null;
 
     // Clear existing timer if due date is changing
-    if (updates.dueDate && updates.dueDate !== task.dueDate) {
+    if (updates.dueDate && new Date(updates.dueDate).getTime() !== task.dueDate.getTime()) {
       this.clearTaskReminder(taskId);
     }
 
-    const updatedTask: ScheduledTask = {
-      ...task,
-      ...updates,
-      updatedAt: new Date().toISOString(),
-    };
-
     // Set completedAt when status changes to completed
     if (updates.status === "completed" && task.status !== "completed") {
-      updatedTask.completedAt = new Date().toISOString();
-    } else if (updates.status !== "completed") {
-      // Remove completedAt if status is not completed
-      delete updatedTask.completedAt;
+      (updates as any).completedAt = new Date();
+    } else if (updates.status && updates.status !== "completed") {
+      (updates as any).completedAt = null;
     }
 
-    this.tasks.set(taskId, updatedTask);
+    const updatedTask = await ScheduledTask.findByIdAndUpdate(
+      taskId,
+      { $set: updates },
+      { new: true }
+    );
 
-    // Schedule new reminder if the task is still pending and has a due date
-    if (updatedTask.status === "pending") {
-      this.scheduleTaskReminder(updatedTask);
+    if (updatedTask && updatedTask.status === "pending") {
+      this.scheduleTaskReminder(updatedTask as any);
     }
 
     return updatedTask;
@@ -171,40 +141,38 @@ class SchedulerService {
   /**
    * Delete a task
    */
-  deleteTask(taskId: string): boolean {
+  async deleteTask(taskId: string): Promise<boolean> {
     this.clearTaskReminder(taskId);
-    return this.tasks.delete(taskId);
+    const result = await ScheduledTask.deleteOne({ _id: taskId });
+    return result.deletedCount > 0;
   }
 
   /**
    * Delete all tasks for a user
    */
-  deleteAllUserTasks(userId: string): number {
-    let count = 0;
-
-    for (const [id, task] of this.tasks.entries()) {
-      if (task.userId === userId) {
-        this.clearTaskReminder(id);
-        this.tasks.delete(id);
-        count++;
-      }
+  async deleteAllUserTasks(userId: string): Promise<number> {
+    // Clear timers for all user tasks
+    const userTasks = await ScheduledTask.find({ userId }, { _id: 1 });
+    for (const t of userTasks) {
+      this.clearTaskReminder(t._id as string);
     }
 
-    return count;
+    const result = await ScheduledTask.deleteMany({ userId });
+    return result.deletedCount;
   }
 
   /**
    * Mark a task as completed
    */
-  completeTask(taskId: string): ScheduledTask | null {
-    return this.updateTask(taskId, { status: "completed" });
+  async completeTask(taskId: string): Promise<IScheduledTask | null> {
+    return this.updateTask(taskId, { status: "completed" } as any);
   }
 
   /**
    * Mark a task as cancelled
    */
-  cancelTask(taskId: string): ScheduledTask | null {
-    return this.updateTask(taskId, { status: "cancelled" });
+  async cancelTask(taskId: string): Promise<IScheduledTask | null> {
+    return this.updateTask(taskId, { status: "cancelled" } as any);
   }
 
   /**
@@ -213,14 +181,13 @@ class SchedulerService {
   async suggestTasks(
     userId: string,
     maxSuggestions: number = 3
-  ): Promise<Partial<ScheduledTask>[]> {
+  ): Promise<Partial<IScheduledTask>[]> {
     try {
-      // Gather context for AI suggestion
+      const userTimezone = await userStateService.getUserTimezone(userId);
       const contextSummary =
         await contextService.generateContextSummary(userId);
 
-      // Get user's task history
-      const userTasks = this.getUserTasks(userId);
+      const userTasks = await this.getUserTasks(userId);
       const completedTasks = userTasks.filter(
         (task) => task.status === "completed"
       );
@@ -228,16 +195,14 @@ class SchedulerService {
         (task) => task.status === "pending"
       );
 
-      // Get relevant memories to inform suggestions
       const relevantMemories = await memoryService.getRelevantMemories(
         userId,
         "tasks goals priorities",
         5
       );
 
-      // Create prompt for AI
       const prompt = `
-Based on the user's context, completed tasks, pending tasks, and relevant memories, suggest ${maxSuggestions} new tasks that would be helpful for the user. 
+Based on the user's context, completed tasks, pending tasks, and relevant memories, suggest ${maxSuggestions} new tasks that would be helpful for the user.
 
 USER CONTEXT:
 ${contextSummary}
@@ -247,12 +212,12 @@ ${completedTasks
   .slice(0, 5)
   .map(
     (t) =>
-      `- ${t.title}: ${t.description} (completed on ${new Date(t.completedAt || "").toLocaleDateString()})`
+      `- ${t.title}: ${t.description} (completed on ${new Date(t.completedAt || "").toLocaleDateString("en-US", { timeZone: userTimezone })})`
   )
   .join("\n")}
 
 PENDING TASKS (${pendingTasks.length}):
-${pendingTasks.map((t) => `- ${t.title}: ${t.description} (due on ${new Date(t.dueDate).toLocaleDateString()})`).join("\n")}
+${pendingTasks.map((t) => `- ${t.title}: ${t.description} (due on ${new Date(t.dueDate).toLocaleDateString("en-US", { timeZone: userTimezone })})`).join("\n")}
 
 RELEVANT MEMORIES:
 ${relevantMemories.map((m) => `- ${m.memory.text}`).join("\n")}
@@ -272,24 +237,18 @@ Format your response as a JSON array of objects, each with these properties:
 TASK SUGGESTIONS:
 `;
 
-      // Generate suggestions using AI
       const response = await aiService.generateResponse(
-        prompt,
-        {
-          temperature: 0.7,
-          max_tokens: 1000,
-        },
+        [{ role: "user", content: prompt }],
+        { ...aiService.getParameters(), temperature: 0.7, max_tokens: 1000 },
         undefined,
         userId
       );
 
-      // Parse suggestions from AI response
       try {
         const jsonMatch = response.text.match(/\[\s*\{.*\}\s*\]/s);
         if (jsonMatch) {
           const suggestions = JSON.parse(jsonMatch[0]);
 
-          // Validate and format suggestions
           return suggestions
             .filter(
               (suggestion: any) =>
@@ -320,28 +279,24 @@ TASK SUGGESTIONS:
   }
 
   /**
-   * Schedule a reminder for a task
+   * Schedule a reminder for a task (runtime only)
    */
-  private scheduleTaskReminder(task: ScheduledTask): void {
-    // Clear any existing timer
-    this.clearTaskReminder(task.id);
+  private scheduleTaskReminder(task: IScheduledTask): void {
+    this.clearTaskReminder(task._id as string);
 
-    // Calculate time until due date
     const now = new Date();
     const dueDate = new Date(task.dueDate);
     const timeUntilDue = dueDate.getTime() - now.getTime();
 
-    // Only schedule if due date is in the future
     if (timeUntilDue > 0) {
       const timer = setTimeout(
         () => {
           console.log(`Reminder: Task "${task.title}" is due now`);
-          // In a real implementation, this would trigger a notification to the user
         },
         Math.min(timeUntilDue, 2147483647)
-      ); // Limit to max setTimeout value
+      );
 
-      this.taskTimers.set(task.id, timer);
+      this.taskTimers.set(task._id as string, timer);
     }
   }
 
@@ -357,15 +312,11 @@ TASK SUGGESTIONS:
   }
 }
 
-// Create singleton instance
 export const schedulerService = new SchedulerService();
 
 /**
- * Initialize the scheduler service
- * This function should be called when the server starts
+ * Initialize the scheduler service — call after MongoDB connects
  */
-export function initScheduler(): void {
-  console.log("Scheduler service initialized");
-  // Any initialization logic can go here
-  // For example, loading tasks from a database
+export async function initScheduler(): Promise<void> {
+  await schedulerService.init();
 }

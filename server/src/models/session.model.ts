@@ -1,13 +1,16 @@
 import mongoose, { Schema, Document } from "mongoose";
+
 // Interface matching the one in session.service.ts
 export interface ISession extends Document {
   _id: string; // Use _id for Mongoose default ID
   userId: string;
+  folderId?: string | null;
   createdAt: Date;
   lastActivity: Date;
   userAgent?: string;
   ipAddress?: string;
   endTime?: Date;
+  deletedAt?: Date;
   metadata?: Record<string, any>;
   // Add chatHistory here if messages are embedded (Alternative to separate Message collection)
   // chatHistory?: {
@@ -35,7 +38,6 @@ const SessionSchema = new Schema<ISession>(
     createdAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
     lastActivity: {
       type: Date,
@@ -50,6 +52,15 @@ const SessionSchema = new Schema<ISession>(
     },
     endTime: {
       type: Date,
+    },
+    folderId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    deletedAt: {
+      type: Date,
+      default: undefined,
     },
     metadata: {
       type: Schema.Types.Mixed,
@@ -72,10 +83,12 @@ const SessionSchema = new Schema<ISession>(
   }
 );
 
-// Create compound indexes for common query patterns
-SessionSchema.index({ userId: 1, lastActivity: -1 }); // For retrieving user's recent sessions
-SessionSchema.index({ userId: 1, createdAt: -1 }); // For retrieving user's sessions by creation time
-SessionSchema.index({ lastActivity: 1 }); // For cleanup of inactive sessions
+// Index for efficient user session lookup
+SessionSchema.index({ userId: 1, lastActivity: -1 });
+SessionSchema.index({ userId: 1, folderId: 1, lastActivity: -1 });
+
+// TTL index: auto-purge soft-deleted sessions after 30 days
+SessionSchema.index({ deletedAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60, partialFilterExpression: { deletedAt: { $exists: true } } });
 
 // Pre-save hook to ensure lastActivity is updated (Mongoose timestamps handle createdAt/updatedAt)
 SessionSchema.pre<ISession>("save", function (next) {

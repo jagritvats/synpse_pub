@@ -60,6 +60,7 @@ export interface TimeContext {
   dayOfWeek: string;
   date: string;
   timestamp: number;
+  timezone: string; // IANA identifier the localTime/dayOfWeek are expressed in
 }
 
 /**

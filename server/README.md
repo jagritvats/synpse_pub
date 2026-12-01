@@ -11,7 +11,6 @@ This is the Express.js backend for the Synapse AI companion application. It prov
 - **Social Integration**: Connect with social media platforms and productivity tools
 - **Telegram Bot**: Interact with Synapse AI through Telegram messenger platform with full memory and context integration
 - **Local AI Processing**: Uses Ollama as default for AI generation with fallback options
-- **Asynchronous Processing**: Uses Kafka for asynchronous processing
 
 ## Getting Started
 
@@ -20,7 +19,6 @@ This is the Express.js backend for the Synapse AI companion application. It prov
 - Node.js (v14 or higher)
 - npm or yarn
 - Ollama (for local AI processing)
-- Kafka (optional, for asynchronous processing)
 
 ### Installation
 
@@ -51,9 +49,6 @@ MONGODB_URI=mongodb://localhost:27017/synapse
 # Telegram Bot (optional)
 TELEGRAM_BOT_TOKEN=your-telegram-bot-token
 TELEGRAM_BOT_USERNAME=YourBotUsername
-
-# Kafka (optional, for asynchronous processing)
-ENABLE_KAFKA=true
 ```
 
 ### Ollama Setup
@@ -216,88 +211,3 @@ Synapse uses Ollama as the primary AI provider for local inference, with fallbac
 - Productivity tool connections (Notion, etc.)
 - Expanded memory management
 - Voice and image processing capabilities
-
-## Asynchronous Processing with Kafka
-
-The server supports asynchronous message processing using Kafka. This allows for better scalability and responsiveness, especially for long-running operations.
-
-### Kafka Integration
-
-Kafka is used for asynchronous processing of various operations, including:
-
-- Chat message processing
-- User summarization
-- Context analysis
-- Memory operations
-- Session operations
-- Activity operations
-- Action operations
-
-### Message Flow
-
-1. A client request arrives at an API endpoint
-2. The request is validated and a placeholder response is sent if appropriate
-3. The operation is queued in Kafka for asynchronous processing
-4. A consumer processes the message and performs the required operation
-5. Results are stored in the database and/or sent to clients via SSE (Server-Sent Events)
-
-### Configuration
-
-Kafka integration can be enabled or disabled using the `ENABLE_KAFKA` environment variable:
-
-```
-ENABLE_KAFKA=true  # Enable Kafka (default)
-ENABLE_KAFKA=false # Disable Kafka and use synchronous processing
-```
-
-### Kafka Topics
-
-The following Kafka topics are used:
-
-- `chat-messages`: For processing user chat messages
-- `summarization`: For generating user and session summaries
-- `context-analysis`: For analyzing message context and generating companion thinking
-- `memory-operations`: For creating, updating, querying, and deleting memories
-- `session-operations`: For creating, updating, and deleting sessions
-- `activity-operations`: For creating, updating, processing, and deleting activities
-- `action-operations`: For processing actions
-
-### Setup
-
-To set up Kafka:
-
-1. Make sure Kafka is installed and running
-2. Configure Kafka connection details in the `.env` file
-3. Run the Kafka setup script: `./kafka-setup.sh`
-
-### Fallback Behavior
-
-If Kafka is disabled or unavailable, the system falls back to synchronous processing. This ensures that the application continues to function even without Kafka.
-
-## API Routes
-
-### Main API Routes
-
-- `/api/auth`: Authentication endpoints
-- `/api/users`: User management
-- `/api/chat`: Chat functionality
-- `/api/memories`: Memory management
-- `/api/actions`: Action management
-- `/api/context`: Context management
-- `/api/scheduler`: Scheduled tasks
-- `/api/social`: Social features
-- `/api/telegram`: Telegram integration
-
-### Development API Routes
-
-- `/api/dev/ai-parameters`: AI configuration
-- `/api/dev/companion-thinking`: Companion thinking analysis
-- `/api/dev/summary`: User and session summarization
-
-## Contributing
-
-Please see CONTRIBUTING.md for guidelines on how to contribute to this project.
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).

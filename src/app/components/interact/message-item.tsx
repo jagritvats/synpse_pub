@@ -1,7 +1,7 @@
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Message } from "@/types/types";
+import { Message, getImageUrl } from "@/types/types";
 import { cn } from "@/lib/utils"; // Assuming cn utility exists for class names
-import { Activity, Trash, RefreshCw, Check, AlertCircle, Zap } from 'lucide-react'; // Import needed icons
+import { Activity, Trash, RefreshCw, Check, AlertCircle, Zap, Brain, Loader2, GitBranch } from 'lucide-react';
 import { Button } from "@/components/ui/button";
 import { chatApi } from "@/types/types";
 import { useState } from "react";
@@ -19,6 +19,7 @@ interface MessageItemProps {
   activeActivityId?: string | null; // Current active activity ID for the session
   onDelete?: (messageId: string) => void; // Callback for deleting messages
   onRestore?: (messageId: string) => void; // Callback for restoring messages
+  onBranch?: (messageId: string) => void; // Callback for branching from this message
 }
 
 export default function MessageItem({ 
@@ -27,7 +28,8 @@ export default function MessageItem({
   possiblyInActivity = false,
   activeActivityId = null,
   onDelete,
-  onRestore
+  onRestore,
+  onBranch
 }: MessageItemProps) {
   const [isHovering, setIsHovering] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -48,7 +50,8 @@ export default function MessageItem({
   // Activity metadata for tooltip
   const activityName = message.metadata?.activityName || message.metadata?.activityType || 'Active';
 
-  // Check if action was executed
+  // Check if action was executed or is in progress
+  const actionInProgress = message.metadata?.actionInProgress;
   const actionExecuted = message.metadata?.actionExecuted || false;
   const actionName = message.metadata?.actionName;
   const actionSuccess = message.metadata?.actionSuccess;
@@ -127,22 +130,64 @@ export default function MessageItem({
             </div>
           ) : (
             <>
-              <p className="text-sm text-gray-800">
-                {message.isDeleted ? <span className="italic text-gray-500">[Message deleted]</span> : message.content}
-              </p>
+              {/* Image attachments */}
+              {message.attachments && message.attachments.length > 0 && !message.isDeleted && (
+                <div className="mb-2 space-y-2">
+                  {message.attachments.map((att) => (
+                    <div key={att.id} className="relative">
+                      <img
+                        src={getImageUrl(att.url)}
+                        alt={att.source === 'ai_generated' ? 'AI generated image' : 'Shared image'}
+                        className="rounded-md max-w-full max-h-64 object-contain cursor-pointer"
+                        onClick={() => window.open(getImageUrl(att.url), '_blank')}
+                      />
+                      {att.source === 'ai_generated' && (
+                        <span className="absolute bottom-1 right-1 text-[10px] bg-black/40 text-white px-1.5 py-0.5 rounded">
+                          AI Generated
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!message.content && message.status === 'PROCESSING' && message.role === 'assistant' ? (
+                <div className="flex items-center space-x-1">
+                  <Brain className="h-3.5 w-3.5 text-amber-600 mr-1" />
+                  <span className="h-1.5 w-1.5 bg-amber-500 rounded-full animate-bounce [animation-delay:-0.3s]"></span>
+                  <span className="h-1.5 w-1.5 bg-amber-500 rounded-full animate-bounce [animation-delay:-0.15s]"></span>
+                  <span className="h-1.5 w-1.5 bg-amber-500 rounded-full animate-bounce"></span>
+                </div>
+              ) : (
+                <p className="text-sm text-gray-800">
+                  {message.isDeleted ? <span className="italic text-gray-500">[Message deleted]</span> : message.content}
+                </p>
+              )}
               
               {/* Inline action buttons that appear on hover */}
-              {isHovering && !message.isDeleted && onDelete && (
-                <div className="absolute -top-3 right-2 bg-white rounded-full shadow-sm border border-gray-200 z-10">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 w-6 p-0 rounded-full text-red-500 hover:bg-red-50"
-                    onClick={handleDelete}
-                    disabled={isDeleting}
-                  >
-                    <Trash className="h-3 w-3" />
-                  </Button>
+              {isHovering && !message.isDeleted && (
+                <div className="absolute -top-3 right-2 flex bg-white rounded-full shadow-sm border border-gray-200 z-10">
+                  {onBranch && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 w-6 p-0 rounded-full text-blue-500 hover:bg-blue-50"
+                      onClick={() => onBranch(message.id)}
+                      title="Branch from here"
+                    >
+                      <GitBranch className="h-3 w-3" />
+                    </Button>
+                  )}
+                  {onDelete && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 w-6 p-0 rounded-full text-red-500 hover:bg-red-50"
+                      onClick={handleDelete}
+                      disabled={isDeleting}
+                    >
+                      <Trash className="h-3 w-3" />
+                    </Button>
+                  )}
                 </div>
               )}
               
@@ -163,8 +208,15 @@ export default function MessageItem({
             </>
           )}
         </div>
-        {/* Action display */}
-        {!isUser && actionExecuted && (
+        {/* Action in progress */}
+        {!isUser && actionInProgress && (
+          <div className="flex items-center mt-1 text-xs text-purple-400 px-2 py-0.5">
+            <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+            <span>{actionInProgress}...</span>
+          </div>
+        )}
+        {/* Action result */}
+        {!isUser && actionExecuted && !actionInProgress && (
           <div className={cn(
             "flex items-center mt-1 text-xs rounded-md px-2 py-1",
             actionSuccess ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"

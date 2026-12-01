@@ -7,8 +7,10 @@ import {
   MessageStatus,
   ChatConfig,
   ChatSessionModel,
+  ImageAttachment,
 } from "../models/chat.model";
 import { aiService } from "./ai.service";
+import { getArchetypePrompts } from "../constants/prompts";
 import { contextService } from "./context.service";
 import { memoryService } from "./memory.service";
 import { chatSessionManager } from "./chat-session.service";
@@ -25,12 +27,10 @@ import { IMessage } from "../models/message.model";
 import { modelEnum } from "../constants/models";
 import { actionManager } from "./action-manager.service";
 import { actionLogService } from "./action-log.service";
+import { failureLogService } from "./failure-log.service";
 import { summaryService } from "./summary.service";
-import {
-  messageProducerService,
-  MessageSource,
-} from "./kafka/message-producer.service";
-import { MemoryType, MemoryCategory } from "../models/memory.model";
+import { contentPolicyService } from "./content-policy.service";
+import { userStateService } from "./user-state.service";
 
 export type ThoughtCategory =
   | "observation"
@@ -45,155 +45,49 @@ const logger = loggerFactory.getLogger("EnhancedChatService");
 const IRRELEVANT_THRESHOLD = 3; // Number of consecutive irrelevant messages to prompt for continuation
 const ACTION_CONFIDENCE_THRESHOLD = 0.6; // Threshold for auto-executing actions
 
+export interface CompanionEmotionPayload {
+  emotion: string;
+  intensity: number;
+}
+
+export type ChatMessageWithCompanionEmotion = ChatMessage & {
+  companionEmotion?: CompanionEmotionPayload;
+};
+
 /**
  * Enhanced chat service that integrates with memory and provides personalized responses
  */
 class EnhancedChatService {
-  // Whether to use Kafka for asynchronous message processing
-  private _useKafka: boolean = true;
-
-  constructor() {
-    // Read environment variable to determine if Kafka should be used
-    this._useKafka = process.env.ENABLE_KAFKA !== "false";
-    logger.info(
-      `EnhancedChatService initialized with useKafka=${this._useKafka}`
-    );
-  }
-
-  /**
-   * Sets whether to use Kafka for message processing
-   */
-  setUseKafka(useKafka: boolean): void {
-    this._useKafka = useKafka;
-    logger.info(`EnhancedChatService useKafka set to ${useKafka}`);
-  }
-
   /**
    * Public entry point: Handles user message, manages session, generates response.
-   * When Kafka is enabled, this will queue the message for async processing.
-   * When Kafka is disabled, this will process the message synchronously.
    */
   async handleMessage(
     userId: string,
     messageText: string,
     sessionId?: string,
     clientMessageId?: string,
-    config?: ChatConfig
-  ): Promise<ChatMessage> {
+    config?: ChatConfig,
+    attachments?: ImageAttachment[],
+    onPhase?: (phase: string) => void,
+    onStreamStart?: (messageId: string) => void,
+    onToken?: (token: string) => void,
+    onActionProgress?: (data: { messageId: string; actionName: string; status: "executing" | "success" | "failed" }) => void,
+    parentMessageId?: string,
+    // Fired by the deferred post-response action pipeline when an action
+    // mutates the assistant message (attachments, metadata, content append).
+    // The controller wires this to an SSE `messageUpdate` so the client
+    // receives the delta after the initial response was already shown.
+    onMessageDelta?: (msg: ChatMessageModel) => void
+  ): Promise<ChatMessageWithCompanionEmotion> {
     logger.info(
       `Handling message for user ${userId}, session ID: ${sessionId || "None provided (will use global)"}`
     );
 
-    // 1. Ensure Session Exists
-    const { persistentSession, finalSessionId, chatSession } =
+    // 1. Ensure Session Exists and is Loaded
+    const { persistentSession, finalSessionId, chatSession, folderContext } =
       await this._ensureSession(userId, sessionId);
-
     if (!persistentSession || !chatSession) {
       // Error handled within _ensureSession, but double-check
-      throw new Error(
-        `Failed to establish session ${finalSessionId || sessionId || "global"} for user ${userId}.`
-      );
-    }
-
-    // Check if Kafka is enabled for chat messages
-    // This respects both global ENABLE_KAFKA and chat-specific KAFKA_CHAT_MESSAGES settings
-    const useKafka =
-      this._useKafka && messageProducerService.isFlowEnabled("chat_messages");
-
-    // If Kafka is disabled or we're in fallback mode, process synchronously
-    if (!useKafka) {
-      logger.info(
-        `Using synchronous processing for message (Kafka chat messages: ${useKafka ? "enabled" : "disabled"})`
-      );
-      return this._processSynchronously(
-        userId,
-        messageText,
-        finalSessionId,
-        clientMessageId,
-        config,
-        persistentSession,
-        chatSession
-      );
-    }
-
-    // Otherwise, create a placeholder message to return immediately
-    // The real processing will happen asynchronously via Kafka
-    const placeholderMessage = new ChatMessageModel({
-      id: clientMessageId || uuidv4(),
-      sessionId: finalSessionId,
-      role: MessageRole.ASSISTANT,
-      content: "", // Empty content for placeholder
-      status: MessageStatus.PROCESSING, // Show it's still processing
-      timestamp: new Date().toISOString(),
-      metadata: {
-        isPlaceholder: true,
-        processingAsync: true,
-      },
-    });
-
-    // Queue the message for async processing
-    try {
-      const requestId = await messageProducerService.queueChatMessage(
-        userId,
-        messageText,
-        finalSessionId,
-        MessageSource.OTHER, // Generic source, specific sources should be set by the caller
-        clientMessageId,
-        config
-      );
-
-      logger.info(
-        `Message queued with requestId ${requestId} for async processing`
-      );
-      // Add requestId to the placeholder message metadata
-      placeholderMessage.metadata = {
-        ...placeholderMessage.metadata,
-        requestId,
-      };
-
-      return placeholderMessage;
-    } catch (error) {
-      logger.error(`Failed to queue message for async processing: ${error}`);
-      logger.info(`Falling back to synchronous processing`);
-
-      // If queueing fails, fall back to synchronous processing
-      return this._processSynchronously(
-        userId,
-        messageText,
-        finalSessionId,
-        clientMessageId,
-        config,
-        persistentSession,
-        chatSession
-      );
-    }
-  }
-
-  /**
-   * Process a text message from Kafka consumer
-   * Similar to _processSynchronously but designed for use by message consumer
-   */
-  async processTextMessage(
-    userId: string,
-    sessionId: string,
-    messageText: string,
-    clientMessageId?: string,
-    config?: ChatConfig
-  ): Promise<{
-    userMessage: ChatMessageModel;
-    assistantMessage: ChatMessageModel;
-    messageId?: string;
-    aiResponse?: string;
-  }> {
-    logger.info(
-      `Processing message from consumer for user ${userId}, session ID: ${sessionId}`
-    );
-
-    // 1. Ensure Session Exists
-    const { persistentSession, finalSessionId, chatSession } =
-      await this._ensureSession(userId, sessionId);
-
-    if (!persistentSession || !chatSession) {
       throw new Error(
         `Failed to establish session ${finalSessionId || sessionId || "global"} for user ${userId}.`
       );
@@ -203,99 +97,6 @@ class EnhancedChatService {
     const commandResult = await this._handleActivityCommand(
       userId,
       finalSessionId,
-      messageText,
-      clientMessageId
-    );
-
-    if (commandResult.handled) {
-      return {
-        userMessage: commandResult.userMessage!,
-        assistantMessage: commandResult.responseMessage!,
-        messageId: commandResult.responseMessage!.id,
-        aiResponse: commandResult.responseMessage!.content,
-      };
-    }
-
-    // Update activeActivity based on command result
-    let activeActivity = commandResult.currentActivity;
-
-    // 3. Process Non-Command Message
-    const { userMessage, assistantMessage } =
-      await this._processNonCommandMessage(
-        userId,
-        finalSessionId,
-        messageText,
-        clientMessageId,
-        activeActivity,
-        persistentSession,
-        chatSession
-      );
-
-    // Post-processing
-    await this._updateCompanionState(assistantMessage, userId);
-
-    // Generate title if needed
-    if (
-      !persistentSession.metadata?.title &&
-      chatSession.chatHistory.length >= 2
-    ) {
-      const messagesContent = chatSession.chatHistory
-        .filter(
-          (msg) =>
-            msg.role === MessageRole.USER || msg.role === MessageRole.ASSISTANT
-        )
-        .map((msg) => msg.content);
-
-      this._generateSessionTitleIfRequired(
-        messagesContent,
-        finalSessionId,
-        userId
-      );
-    }
-
-    return {
-      userMessage,
-      assistantMessage,
-      messageId: assistantMessage.id,
-      aiResponse: assistantMessage.content,
-    };
-  }
-
-  /**
-   * Process a message synchronously (used as fallback when Kafka is unavailable)
-   * Contains the original handleMessage logic
-   */
-  private async _processSynchronously(
-    userId: string,
-    messageText: string,
-    sessionId: string,
-    clientMessageId?: string,
-    config?: ChatConfig,
-    persistentSession?: ISession | null,
-    chatSession?: ChatSession | null
-  ): Promise<ChatMessage> {
-    logger.info(
-      `Processing message synchronously for user ${userId}, session ID: ${sessionId}`
-    );
-
-    // If session info wasn't provided, ensure it exists
-    if (!persistentSession || !chatSession) {
-      const sessionResult = await this._ensureSession(userId, sessionId);
-      persistentSession = sessionResult.persistentSession;
-      sessionId = sessionResult.finalSessionId;
-      chatSession = sessionResult.chatSession;
-
-      if (!persistentSession || !chatSession) {
-        throw new Error(
-          `Failed to establish session ${sessionId} for user ${userId}.`
-        );
-      }
-    }
-
-    // 2. Check for and potentially handle Activity Command
-    const commandResult = await this._handleActivityCommand(
-      userId,
-      sessionId,
       messageText,
       clientMessageId
     );
@@ -309,17 +110,29 @@ class EnhancedChatService {
     const { userMessage, assistantMessage } =
       await this._processNonCommandMessage(
         userId,
-        sessionId,
+        finalSessionId,
         messageText,
         clientMessageId,
         activeActivity, // Pass potentially updated activity
         persistentSession,
-        chatSession
+        chatSession,
+        attachments,
+        onPhase,
+        onStreamStart,
+        onToken,
+        onActionProgress,
+        folderContext,
+        parentMessageId,
+        onMessageDelta
       );
 
     // --- Post-processing ---
-    // Update companion state based on the final assistant message
-    await this._updateCompanionState(assistantMessage, userId);
+    // Persist companion state in the background so delivery is not blocked.
+    (assistantMessage as ChatMessageWithCompanionEmotion).companionEmotion =
+      this._scheduleCompanionStateUpdate(
+        assistantMessage,
+        userId
+      );
 
     // Generate title if needed
     if (
@@ -333,7 +146,11 @@ class EnhancedChatService {
         )
         .map((msg) => msg.content);
 
-      this._generateSessionTitleIfRequired(messagesContent, sessionId, userId);
+      this._generateSessionTitleIfRequired(
+        messagesContent,
+        finalSessionId,
+        userId
+      );
     }
 
     return assistantMessage;
@@ -354,6 +171,7 @@ class EnhancedChatService {
     finalSessionId: string;
     chatSession: ChatSession | null;
     initialActivity: IActivity | null;
+    folderContext: { folderId: string; name: string; description: string; isIsolated: boolean } | null;
   }> {
     let persistentSession: ISession | null = null;
     let finalSessionId = sessionId;
@@ -397,6 +215,7 @@ class EnhancedChatService {
         finalSessionId: "",
         chatSession: null,
         initialActivity: null,
+        folderContext: null,
       };
     }
 
@@ -422,6 +241,7 @@ class EnhancedChatService {
           finalSessionId,
           chatSession: null,
           initialActivity: null,
+          folderContext: null,
         };
       }
 
@@ -464,7 +284,26 @@ class EnhancedChatService {
       }
     }
 
-    return { persistentSession, finalSessionId, chatSession, initialActivity };
+    // 4. Resolve Folder Context
+    let folderContext: { folderId: string; name: string; description: string; isIsolated: boolean } | null = null;
+    if (persistentSession.folderId) {
+      try {
+        const { folderService } = await import("./folder.service");
+        const folder = await folderService.getFolder(persistentSession.folderId);
+        if (folder) {
+          folderContext = {
+            folderId: folder._id,
+            name: folder.name,
+            description: folder.description,
+            isIsolated: folder.isIsolated,
+          };
+        }
+      } catch (err) {
+        logger.warn(`Failed to resolve folder for session ${finalSessionId}:`, err);
+      }
+    }
+
+    return { persistentSession, finalSessionId, chatSession, initialActivity, folderContext };
   }
 
   /**
@@ -479,9 +318,8 @@ class EnhancedChatService {
     clientMessageId?: string
   ): Promise<{
     handled: boolean;
-    responseMessage?: ChatMessageModel;
+    responseMessage?: ChatMessage;
     currentActivity: IActivity | null;
-    userMessage: ChatMessageModel | null;
   }> {
     const activityCommandResult = await activityService.processActivityCommand(
       userId,
@@ -491,13 +329,12 @@ class EnhancedChatService {
     );
 
     let currentActivity: IActivity | null = null;
-    let userMessage: ChatMessageModel | null = null;
 
     if (activityCommandResult.handled) {
       logger.info(`Message identified as activity command: ${messageText}`);
 
       // Add user command message to history
-      userMessage = new ChatMessageModel({
+      const userMessage = new ChatMessageModel({
         id: clientMessageId || uuidv4(),
         sessionId: sessionId,
         role: MessageRole.USER,
@@ -568,7 +405,6 @@ class EnhancedChatService {
         handled: true,
         responseMessage: assistantMessage,
         currentActivity,
-        userMessage,
       };
     } else {
       // If not handled as a command, get the currently active activity
@@ -576,12 +412,7 @@ class EnhancedChatService {
         userId,
         sessionId
       );
-      return {
-        handled: false,
-        responseMessage: undefined,
-        currentActivity,
-        userMessage: null,
-      };
+      return { handled: false, currentActivity };
     }
   }
 
@@ -607,7 +438,7 @@ class EnhancedChatService {
         } catch (saveError) {
           logger.error(
             `Failed to save activity ${activeActivity._id} after updating prompt time:`,
-            saveError instanceof Error ? saveError : String(saveError)
+            saveError
           );
           // Decide how to handle this - potentially proceed without saving?
         }
@@ -649,7 +480,15 @@ class EnhancedChatService {
     clientMessageId: string | undefined,
     initialActivity: IActivity | null, // Activity state *before* processing this message
     persistentSession: ISession, // Pass persistent session for title check
-    chatSession: ChatSession // Pass chat session for title check
+    chatSession: ChatSession, // Pass chat session for title check
+    attachments?: ImageAttachment[],
+    onPhase?: (phase: string) => void,
+    onStreamStart?: (messageId: string) => void,
+    onToken?: (token: string) => void,
+    onActionProgress?: (data: { messageId: string; actionName: string; status: "executing" | "success" | "failed" }) => void,
+    folderContext?: { folderId: string; name: string; description: string; isIsolated: boolean } | null,
+    parentMessageId?: string,
+    onMessageDelta?: (msg: ChatMessageModel) => void
   ): Promise<{
     userMessage: ChatMessageModel;
     assistantMessage: ChatMessageModel;
@@ -684,6 +523,9 @@ class EnhancedChatService {
       }
     }
 
+    // Correlate every LLM call for this user turn (chat + thinking + tails)
+    const turnId = uuidv4();
+
     // 1. Create and Store User Message
     const userMessage = new ChatMessageModel({
       id: clientMessageId || uuidv4(),
@@ -693,6 +535,9 @@ class EnhancedChatService {
       status: MessageStatus.COMPLETED, // Assume user message is always complete
       timestamp: new Date().toISOString(),
       metadata: {}, // Initialize metadata
+      attachments: attachments,
+      folderId: folderContext?.folderId ?? null,
+      parentMessageId: parentMessageId || undefined,
     });
 
     let activityProcessResult: {
@@ -774,12 +619,55 @@ class EnhancedChatService {
     );
 
     try {
+      // Emit SSE phase: context/memory assembly happening
+      onPhase?.("remembering");
+
+      // Inject reply context so the AI knows what the user is responding to
+      let messageTextForAI = messageText;
+      if (parentMessageId) {
+        logger.debug(`Reply context: looking up parent message ${parentMessageId}`);
+        const parentMsg = await MessageModel.findOne({ _id: parentMessageId }).lean().exec();
+        if (parentMsg) {
+          const truncated = parentMsg.content.length > 200
+            ? parentMsg.content.slice(0, 200) + "..."
+            : parentMsg.content;
+          const replyTz = await userStateService.getUserTimezone(userId);
+          const time = new Date(parentMsg.timestamp).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: replyTz });
+          messageTextForAI = `[User replying to message sent at ${time}: "${truncated}"]\n${messageText}`;
+          logger.debug(`Reply context injected: replying to "${truncated.slice(0, 50)}..."`);
+        } else {
+          logger.warn(`Reply context: parent message ${parentMessageId} not found in DB`);
+        }
+      } else {
+        logger.debug(`No parentMessageId provided for message`);
+      }
+
+      // Content safety check on user input
+      const policyCheck = contentPolicyService.checkUserInput(messageTextForAI);
+      if (!policyCheck.allowed) {
+        logger.warn(`Blocked message from user ${userId}: ${policyCheck.reason}`);
+        assistantMessagePlaceholder.content = "I'd rather not go there. Want to talk about something else?";
+        assistantMessagePlaceholder.status = MessageStatus.COMPLETED;
+        chatSessionManager.addMessage(sessionId, assistantMessagePlaceholder);
+        this._saveMessageToDB(assistantMessagePlaceholder, userId);
+        return { userMessage, assistantMessage: assistantMessagePlaceholder };
+      }
+      if (policyCheck.flagged) {
+        logger.warn(`Flagged message from user ${userId}: ${policyCheck.reason}`);
+      }
+
       const aiResult = await aiService.processUserMessage(
         userId,
         sessionId,
-        messageText,
+        messageTextForAI,
         userMessage.id,
-        currentActivity // Pass the potentially updated activity state
+        currentActivity, // Pass the potentially updated activity state
+        attachments,
+        onPhase, // Pass phase callback for composing phase
+        onStreamStart,
+        onToken,
+        folderContext,
+        turnId
       );
 
       logger.info(
@@ -816,45 +704,53 @@ class EnhancedChatService {
         );
       }
 
-      // 5. Check for action triggers in AI response
-      const actionResult =
-        await actionManager.checkAndExecuteActionsFromMessage(
-          userId,
-          sessionId,
-          finalAssistantMessage.id,
-          finalAssistantMessage.content,
-          ACTION_CONFIDENCE_THRESHOLD
-        );
-
-      // If action was executed, include result in message metadata
-      if (actionResult.executed) {
-        finalAssistantMessage.metadata = {
-          ...finalAssistantMessage.metadata,
-          actionExecuted: true,
-          actionId: actionResult.actionId,
-          actionName: actionResult.actionName,
-          actionSuccess: !actionResult.error,
-          actionMessage: actionResult.error || actionResult.result?.message,
-        };
-
+      // 5. Save the assistant message in its current state and return.
+      // Action-manager checking + execution is moved off the critical path
+      // (see _runPostResponseActions) so the controller can emit the SSE
+      // final messageUpdate immediately. The deferred pipeline mutates the
+      // message later and pushes a delta via onMessageDelta if needed.
+      if (finalAssistantMessage.attachments?.length) {
         logger.info(
-          `Action ${actionResult.actionName} was executed and added to message metadata`
+          `Message ${finalAssistantMessage.id} has ${finalAssistantMessage.attachments.length} attachment(s): ${JSON.stringify(finalAssistantMessage.attachments.map(a => ({ id: a.id, url: a.url })))}`
         );
       }
-
-      // --- Add to manager and save AFTER potential metadata updates ---
       chatSessionManager.addMessage(sessionId, finalAssistantMessage);
       logger.debug(
         `Added assistant message ${finalAssistantMessage.id} to manager.`
       );
       this._saveMessageToDB(finalAssistantMessage, userId); // Save async
 
+      // Fire and forget — action checking runs after the response is emitted.
+      void this._runPostResponseActions(
+        userId,
+        sessionId,
+        finalAssistantMessage,
+        messageText,
+        onActionProgress,
+        onMessageDelta
+      );
+
       return { userMessage, assistantMessage: finalAssistantMessage };
     } catch (error) {
       logger.error(
         `Error during AI processing pipeline for session ${sessionId}:`,
-        error instanceof Error ? error : String(error)
+        error
       );
+
+      // The error is swallowed into an error placeholder below (so the client
+      // gets a graceful bubble) — meaning it never reaches the controller's
+      // catch or the global handler. Log it here so admins can see when users
+      // fail to receive a real response.
+      void failureLogService.logFailure({
+        failureType: "message_receive",
+        context: "AI processing pipeline failed; returned error placeholder",
+        errorMessage: (error as Error).message || "Unknown error",
+        errorStack: (error as Error).stack,
+        userId,
+        sessionId,
+        severity: "high",
+      });
+
       // Update placeholder with error info
       assistantMessagePlaceholder.status = MessageStatus.ERROR;
       assistantMessagePlaceholder.content = `Sorry, I encountered an error: ${(error as Error).message}`;
@@ -874,6 +770,101 @@ class EnhancedChatService {
 
       // Return the error message as the assistant response
       return { userMessage, assistantMessage: assistantMessagePlaceholder };
+    }
+  }
+
+  /**
+   * Runs action-manager scoring + execution AFTER the assistant message has
+   * already been emitted via SSE. Detached from the request lifecycle —
+   * exceptions are logged, never propagated. Only emits the delta SSE when
+   * the message was actually mutated (most chats produce no action).
+   */
+  private async _runPostResponseActions(
+    userId: string,
+    sessionId: string,
+    finalAssistantMessage: ChatMessageModel,
+    messageText: string,
+    onActionProgress?: (data: { messageId: string; actionName: string; status: "executing" | "success" | "failed" }) => void,
+    onMessageDelta?: (msg: ChatMessageModel) => void
+  ): Promise<void> {
+    try {
+      const actionResult = await actionManager.checkAndExecuteActionsFromMessage(
+        userId,
+        sessionId,
+        finalAssistantMessage.id,
+        messageText,
+        finalAssistantMessage.content,
+        ACTION_CONFIDENCE_THRESHOLD,
+        // Progress callback — notify client before action runs
+        (actionName: string) => {
+          onActionProgress?.({
+            messageId: finalAssistantMessage.id,
+            actionName,
+            status: "executing",
+          });
+        }
+      );
+
+      let mutated = false;
+
+      if (actionResult.executed) {
+        onActionProgress?.({
+          messageId: finalAssistantMessage.id,
+          actionName: actionResult.actionName || actionResult.actionId || "Action",
+          status: actionResult.error ? "failed" : "success",
+        });
+        finalAssistantMessage.metadata = {
+          ...finalAssistantMessage.metadata,
+          actionExecuted: true,
+          actionId: actionResult.actionId,
+          actionName: actionResult.actionName,
+          actionSuccess: !actionResult.error,
+          actionMessage: actionResult.error || actionResult.result?.message,
+        };
+        mutated = true;
+
+        if (actionResult.result?.attachment) {
+          finalAssistantMessage.attachments = [
+            ...(finalAssistantMessage.attachments || []),
+            actionResult.result.attachment,
+          ];
+          logger.info(
+            `Attached ${actionResult.result.attachment.type} to message ${finalAssistantMessage.id}: ${actionResult.result.attachment.url}`
+          );
+        }
+
+        logger.info(
+          `Action ${actionResult.actionName} was executed and added to message metadata`
+        );
+      } else if (actionResult.actionId && actionResult.error) {
+        // Action was attempted but failed — surface to user
+        finalAssistantMessage.metadata = {
+          ...finalAssistantMessage.metadata,
+          actionAttempted: true,
+          actionId: actionResult.actionId,
+          actionName: actionResult.actionName,
+          actionSuccess: false,
+          actionError: actionResult.error,
+        };
+        finalAssistantMessage.content += `\n\n*[I tried to ${actionResult.actionName?.toLowerCase() || "perform an action"} but it didn't work: ${actionResult.error}]*`;
+        mutated = true;
+        logger.warn(
+          `Action ${actionResult.actionName} failed: ${actionResult.error}`
+        );
+      }
+
+      if (mutated) {
+        // Persist the post-mutation state — overwrite the earlier save.
+        this._saveMessageToDB(finalAssistantMessage, userId);
+        // Push the delta to the client via SSE so the rendered message
+        // reflects the action result (attachment, metadata, content append).
+        onMessageDelta?.(finalAssistantMessage);
+      }
+    } catch (err) {
+      logger.error(
+        `Post-response action pipeline failed for message ${finalAssistantMessage.id}:`,
+        err
+      );
     }
   }
 
@@ -936,7 +927,7 @@ class EnhancedChatService {
     } catch (error) {
       logger.warn(
         `Error updating game state for activity ${activityId}:`,
-        error instanceof Error ? error : String(error)
+        error
       );
     }
   }
@@ -1002,10 +993,10 @@ class EnhancedChatService {
   /**
    * Updates companion state based on the assistant's message.
    */
-  private async _updateCompanionState(
+  private _scheduleCompanionStateUpdate(
     finalAssistantMessage: ChatMessageModel,
     userId: string
-  ) {
+  ): CompanionEmotionPayload | undefined {
     // --- Lightweight Companion State Update ---
     try {
       const aiResponseContent = String(finalAssistantMessage).toLowerCase();
@@ -1042,18 +1033,27 @@ class EnhancedChatService {
         inferredEmotion = CompanionEmotion.DETERMINED;
       }
 
-      // Update emotion and add a thought (don't necessarily need to await if we don't need the result immediately)
-      // Using await for now for simplicity in sequential execution and error catching
-      await companionStateService.updateEmotion(userId, inferredEmotion);
-      await companionStateService.addThought(
-        userId,
-        "just talked to user",
-        "reflection", // category
-        2 // priority
-      );
-      logger.debug(
-        `Updated companion state for user ${userId} after AI response.`
-      );
+      void (async () => {
+        await companionStateService.updateEmotion(userId, inferredEmotion);
+        await companionStateService.addThought(
+          userId,
+          "just talked to user",
+          "reflection", // category
+          2 // priority
+        );
+        logger.debug(
+          `Updated companion state for user ${userId} after AI response.`
+        );
+      })().catch((stateUpdateError) => {
+        logger.warn(
+          `[EnhancedChatService] Failed to update companion state for user ${userId} after AI response: ${stateUpdateError}`
+        );
+      });
+
+      return {
+        emotion: inferredEmotion,
+        intensity: 5,
+      };
     } catch (stateUpdateError) {
       logger.warn(
         `[EnhancedChatService] Failed to update companion state for user ${userId} after AI response: ${stateUpdateError}`
@@ -1061,6 +1061,7 @@ class EnhancedChatService {
       // Do not re-throw, just log the warning.
     }
     // --- End Companion State Update ---
+    return undefined;
   }
 
   /**
@@ -1179,16 +1180,16 @@ class EnhancedChatService {
     } catch (error) {
       logger.error(
         `[EnhancedChatService] Error loading history from DB for session ${sessionId}:`,
-        error instanceof Error ? error : String(error)
+        error
       );
       // Decide if you want to throw or just log
     }
   }
 
   /**
-   * Saves a message to the database asynchronously and creates a memory entry for user messages.
+   * Saves a message to the database asynchronously.
    */
-  private async _saveMessageToDB(message: ChatMessageModel, userId: string) {
+  private _saveMessageToDB(message: ChatMessageModel, userId: string) {
     try {
       logger.debug(`Saving message ${message.id} to DB`);
 
@@ -1206,57 +1207,39 @@ class EnhancedChatService {
           ]
         : undefined;
 
-      // Create the message document
-      await MessageModel.create({
+      // Create a database message from the chat message
+      const messageDoc = new MessageModel({
         _id: message.id,
-        userId,
+        userId: userId,
         sessionId: message.sessionId,
         role: message.role,
         content: message.content,
-        status: message.status,
         timestamp: new Date(message.timestamp),
-        metadata: message.metadata ? { ...message.metadata } : undefined,
+        metadata: message.metadata,
+        attachments: message.attachments,
         executedActions,
+        parentMessageId: message.parentMessageId,
+        isDeleted: false,
       });
 
-      // For user messages, also create a memory entry
-      if (
-        message.role === MessageRole.USER &&
-        message.status === MessageStatus.COMPLETED
-      ) {
-        try {
-          logger.debug(`Creating memory entry for user message ${message.id}`);
-
-          // Store the actual message content in memory
-          const memoryImportance = message.content.includes("?") ? 4 : 3; // Higher importance for questions
-
-          await memoryService.addMemory(
-            userId,
-            message.content,
-            MemoryType.MEDIUM_TERM, // Store user messages for medium-term reference
-            "user-message", // Source
-            {
-              messageId: message.id,
-              sessionId: message.sessionId,
-              timestamp: message.timestamp,
-              isUserMessage: true,
-            },
-            memoryImportance, // Medium importance
-            MemoryCategory.CONVERSATION as MemoryCategory // Conversation category
-          );
-          logger.debug(`Created memory entry for message ${message.id}`);
-        } catch (memoryError) {
-          logger.error(
-            `Error creating memory for message ${message.id}:`,
-            memoryError instanceof Error ? memoryError : String(memoryError)
-          );
-        }
-      }
+      // Save to database
+      const isUserMessage = message.role === MessageRole.USER;
+      messageDoc
+        .save()
+        .then(() => {
+          logger.debug(`Message ${message.id} saved to DB`);
+          if (isUserMessage) {
+            // Fire-and-forget: reset win-back streak so the scheduler treats
+            // this user as freshly active. Failures are logged inside the
+            // service itself and don't affect message persistence.
+            userStateService.onUserMessageReceived(userId).catch(() => {});
+          }
+        })
+        .catch((err) => {
+          logger.error(`Error saving message ${message.id} to DB:`, err);
+        });
     } catch (err) {
-      logger.error(
-        `Error creating message document for ${message.id}:`,
-        err instanceof Error ? err : String(err)
-      );
+      logger.error(`Error creating message document for ${message.id}:`, err);
     }
   }
 
@@ -1305,11 +1288,19 @@ class EnhancedChatService {
     `;
 
     try {
+      const state = await companionStateService.getOrCreateCompanionState(userId);
+      const archetypePrompts = getArchetypePrompts(state?.personalityArchetype || "warm");
       const response = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 150, temperature: 0.7 },
-        "You are an AI assistant providing helpful suggestions.",
-        userId
+        { model: modelEnum.gemma3o4b, max_tokens: 150, temperature: 0.85 },
+        archetypePrompts.suggestionSystemPrompt,
+        userId,
+        {
+          family: "auxiliary",
+          feature: "chat-suggestion",
+          userId,
+          sourceService: "EnhancedChatService",
+        }
       );
       const suggestion = response.text.trim();
       return suggestion &&
@@ -1317,10 +1308,7 @@ class EnhancedChatService {
         ? suggestion
         : "";
     } catch (error) {
-      logger.error(
-        `Error generating suggestion for user ${userId}:`,
-        error instanceof Error ? error : String(error)
-      );
+      logger.error(`Error generating suggestion for user ${userId}:`, error);
       return "";
     }
   }
@@ -1367,9 +1355,16 @@ class EnhancedChatService {
     try {
       const response = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 250, temperature: 0.3 },
+        { model: modelEnum.gemma3o4b, max_tokens: 250, temperature: 0.35 },
         "You are an AI assistant analyzing chat conversations and outputting JSON.",
-        session.userId
+        session.userId,
+        {
+          family: "auxiliary",
+          feature: "chat-analysis",
+          userId: session.userId,
+          sessionId,
+          sourceService: "EnhancedChatService",
+        }
       );
       const analysisText = response.text.trim();
 
@@ -1397,7 +1392,7 @@ class EnhancedChatService {
       } catch (parseError) {
         logger.error(
           `Error parsing analysis JSON for session ${sessionId}. Raw text: ${analysisText}`,
-          parseError instanceof Error ? parseError : String(parseError)
+          parseError
         );
         return {
           topics: ["Conversation Analysis Failed"],
@@ -1408,7 +1403,7 @@ class EnhancedChatService {
     } catch (error) {
       logger.error(
         `Error analyzing conversation for session ${sessionId}:`,
-        error instanceof Error ? error : String(error)
+        error
       );
       return {
         topics: [],
@@ -1430,7 +1425,7 @@ class EnhancedChatService {
     );
 
     const timeData = await contextService.getTimeContext(userId);
-    const timeOfDay = timeData.timeOfDay;
+    const timeOfDay = timeData?.data?.timeOfDay || "day";
 
     const prompt = `
       Create a personalized greeting for a user. It's currently ${timeOfDay}.
@@ -1444,11 +1439,19 @@ class EnhancedChatService {
     `;
 
     try {
+      const state = await companionStateService.getOrCreateCompanionState(userId);
+      const archetypePrompts = getArchetypePrompts(state?.personalityArchetype || "warm");
       const response = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 100, temperature: 0.8 },
-        "You are a friendly assistant creating a personalized greeting.",
-        userId
+        { model: modelEnum.gemma3o4b, max_tokens: 100, temperature: 0.95 },
+        archetypePrompts.greetingSystemPrompt,
+        userId,
+        {
+          family: "auxiliary",
+          feature: "chat-greeting",
+          userId,
+          sourceService: "EnhancedChatService",
+        }
       );
       const greeting = response.text.trim().replace("“", "").replace("”", "");
       return greeting && greeting !== "[Error generating auxiliary response]"
@@ -1457,9 +1460,78 @@ class EnhancedChatService {
     } catch (error) {
       logger.error(
         `Error generating personalized greeting for user ${userId}:`,
-        error instanceof Error ? error : String(error)
+        error
       );
       return `Good ${timeOfDay}! How can I help you today?`;
+    }
+  }
+
+  /**
+   * Generates a proactive/scheduled message without creating a visible user message.
+   * The systemPrompt is used as AI instruction only — not saved to chat history.
+   */
+  async generateProactiveMessage(
+    userId: string,
+    sessionId: string,
+    systemPrompt: string
+  ): Promise<ChatMessageModel> {
+    logger.info(
+      `Generating proactive message for user ${userId}, session ${sessionId}`
+    );
+
+    const { persistentSession, finalSessionId, chatSession } =
+      await this._ensureSession(userId, sessionId);
+    if (!persistentSession || !chatSession) {
+      throw new Error(
+        `Failed to establish session ${sessionId} for proactive message.`
+      );
+    }
+
+    try {
+      const state =
+        await companionStateService.getOrCreateCompanionState(userId);
+      const archetypePrompts = getArchetypePrompts(
+        state?.personalityArchetype || "warm"
+      );
+
+      const response = await aiService.generateAuxiliaryResponse(
+        systemPrompt,
+        { max_tokens: 200, temperature: 0.95 },
+        archetypePrompts.baseCompanionPrompt,
+        userId,
+        {
+          family: "auxiliary",
+          feature: "chat-proactive-message",
+          userId,
+          sessionId: finalSessionId,
+          sourceService: "EnhancedChatService",
+        }
+      );
+
+      const content =
+        response.text.trim() ||
+        "Hey! Just checking in — how are things going?";
+
+      const assistantMessage = new ChatMessageModel({
+        id: uuidv4(),
+        sessionId: finalSessionId,
+        role: MessageRole.ASSISTANT,
+        content,
+        status: MessageStatus.COMPLETED,
+        timestamp: new Date().toISOString(),
+        metadata: { isProactive: true, isScheduledMessage: true },
+      });
+
+      chatSessionManager.addMessage(finalSessionId, assistantMessage);
+      this._saveMessageToDB(assistantMessage, userId);
+
+      return assistantMessage;
+    } catch (error) {
+      logger.error(
+        `Error generating proactive message for user ${userId}:`,
+        error
+      );
+      throw error;
     }
   }
 
@@ -1475,9 +1547,16 @@ class EnhancedChatService {
       const title = await aiService
         .generateAuxiliaryResponse(
           `Generate a concise (3-5 word) title for the following chat exchange:\n\n${messagesContent.slice(-6).join("\n---\n")}`,
-          { model: modelEnum.gemma3o4b, max_tokens: 20 },
+          { model: modelEnum.gemma3o4b, max_tokens: 20, temperature: 0.55 },
           "You are an expert at summarizing conversations into short titles.",
-          userId
+          userId,
+          {
+            family: "auxiliary",
+            feature: "chat-title",
+            userId,
+            sessionId: finalSessionId,
+            sourceService: "EnhancedChatService",
+          }
         )
         .then((res) => res.text.replace(/["']/g, "").trim());
 
@@ -1499,7 +1578,7 @@ class EnhancedChatService {
     } catch (titleError) {
       logger.error(
         `Error generating title for session ${finalSessionId}:`,
-        titleError instanceof Error ? titleError : String(titleError)
+        titleError
       );
     }
   }
@@ -1520,10 +1599,7 @@ class EnhancedChatService {
       await this._loadHistoryFromDB(sessionId, userId, includeDeleted);
       return true;
     } catch (error) {
-      logger.error(
-        `Error reloading session history for ${sessionId}:`,
-        error instanceof Error ? error : String(error)
-      );
+      logger.error(`Error reloading session history for ${sessionId}:`, error);
       return false;
     }
   }

@@ -1,104 +1,89 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
-import { userService } from "../services/user.service"; // Import UserService
-import { loggerFactory } from "../utils/logger.service";
-// import { User } from "../../../server/src/core/entities/user.entity";
-// import { SECRET_KEY } from "../config/env"; // Assuming env config path
+import { userService } from "../services/user.service";
+import { UserRole, UserStatus, UserPlan } from "../models/user.model";
+import { authTokenService } from "../services/auth-token.service";
 
-const logger = loggerFactory.getLogger("AuthMiddleware");
+/**
+ * Type definition for the authenticated user
+ */
+declare global {
+  namespace Express {
+    interface User {
+      id: string;
+      username: string;
+      email: string;
+      role: UserRole;
+      status: UserStatus;
+      plan: UserPlan;
+      emailVerified: boolean;
+    }
+
+    interface Request {
+      user?: User;
+    }
+  }
+}
 
 /**
  * Authentication middleware that verifies JWT tokens in the request
- * For development purposes, this can be set to bypass authentication
  */
 export const authMiddleware = async (
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
-  // Check if this is an SSE request
-  const isSSE = req.path.includes("/events") && req.method === "GET";
-
-  // SSE endpoints have their own auth handling, so we can bypass the middleware
-  // to avoid double-checking the token and potentially generating conflicting headers
-  if (isSSE) {
-    logger.debug(
-      `Bypassing auth middleware for SSE endpoint: ${req.path} - Auth will be handled in the endpoint`
-    );
-    return next();
-  }
-
-  let token: string | undefined;
-
-  // First try to get token from Authorization header
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    token = authHeader.split(" ")[1];
-    logger.debug(
-      `Using token from Authorization header for ${req.method} ${req.path}`
-    );
-  }
-  // Then check query parameters for other requests
-  else if (req.query.token) {
-    token = req.query.token as string;
-    logger.debug(
-      `Using token from query parameter for ${req.method} ${req.path}`
-    );
-  }
 
-  if (!token) {
-    logger.warn(
-      `Authentication failed: No token provided for ${req.method} ${req.path}`
-    );
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
     res.status(401).json({ message: "Unauthorized: No token provided" });
     return;
   }
 
+  const token = authHeader.split(" ")[1];
+
   try {
-    // Ensure SECRET_KEY is defined
     const secret = process.env.JWT_SECRET;
     if (!secret) {
-      logger.error("JWT_SECRET is not defined in environment variables.");
+      console.error("JWT_SECRET is not defined in environment variables.");
       res.status(500).json({
         message: "Internal server error: Authentication configuration missing.",
       });
       return;
     }
 
-    const decoded = jwt.verify(token, secret) as { id: string }; // Adjust payload type if needed
-    logger.debug(`Token verified for user ID: ${decoded.id}`);
+    const decoded = authTokenService.verifyAccessToken(token);
 
-    // Fetch user using UserService
-    const user = await userService.findUserById(decoded.id);
-
-    if (!user) {
-      logger.warn(`Authentication failed: User ${decoded.id} not found`);
-      res.status(401).json({ message: "Unauthorized: User not found" });
+    if (decoded.tokenType && decoded.tokenType !== "access") {
+      res.status(401).json({ message: "Unauthorized: Invalid token type" });
       return;
     }
 
-    // Attach user to request (ensure type compatibility)
+    const user = await userService.findUserById(decoded.id);
+
+    if (!user) {
+      res.status(401).json({ message: "Unauthorized: User not found", code: "USER_NOT_FOUND" });
+      return;
+    }
+
     req.user = {
-      id: user._id.toString(), // Use _id from Mongoose doc
+      id: String(user._id),
+      username: user.username,
       email: user.email,
-      // Add role or other fields if necessary
+      role: user.role || "user",
+      status: user.status || "pending",
+      plan: user.plan || "free",
+      emailVerified: user.emailVerified ?? false,
     };
 
-    logger.debug(
-      `User ${user._id} authenticated for ${req.method} ${req.path}`
-    );
     next();
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError) {
-      logger.warn(`JWT verification failed: ${error.message}`);
       res.status(401).json({ message: `Unauthorized: ${error.message}` });
     } else if (error instanceof jwt.TokenExpiredError) {
-      logger.warn(`Token expired for ${req.method} ${req.path}`);
       res.status(401).json({ message: "Unauthorized: Token expired" });
     } else {
-      logger.error(
-        `Auth Middleware Error: ${error instanceof Error ? error.message : String(error)}`
-      );
+      console.error("Auth Middleware Error:", error);
       res
         .status(500)
         .json({ message: "Internal server error during authentication." });
@@ -109,21 +94,62 @@ export const authMiddleware = async (
 export const validateRequest = authMiddleware;
 
 /**
- * Type definition for the authenticated user
+ * Middleware that requires the user to be approved (or admin)
  */
-declare global {
-  namespace Express {
-    interface User {
-      id: string;
-      email: string;
-      role?: string;
-    }
-
-    interface Request {
-      user?: User;
-    }
+export const requireApproved = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  if (!req.user) {
+    res.status(401).json({ message: "Unauthorized" });
+    return;
   }
-}
+
+  if (req.user.role === "admin") {
+    next();
+    return;
+  }
+
+  if (req.user.status !== "approved") {
+    res.status(403).json({
+      message: "Account not approved",
+      status: req.user.status,
+    });
+    return;
+  }
+
+  if (!req.user.emailVerified) {
+    res.status(403).json({
+      message: "Email not verified",
+      emailVerified: false,
+    });
+    return;
+  }
+
+  next();
+};
+
+/**
+ * Middleware that requires admin role
+ */
+export const requireAdmin = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  if (!req.user) {
+    res.status(401).json({ message: "Unauthorized" });
+    return;
+  }
+
+  if (req.user.role === "admin") {
+    next();
+    return;
+  }
+
+  res.status(403).json({ message: "Admin access required" });
+};
 
 /**
  * Optional authentication middleware that doesn't require auth
@@ -134,78 +160,37 @@ export const optionalAuthMiddleware = async (
   res: Response,
   next: NextFunction
 ): Promise<void> => {
-  // Check if this is an SSE request
-  const isSSE = req.path.includes("/events") && req.method === "GET";
-
-  // SSE endpoints have their own auth handling
-  if (isSSE) {
-    logger.debug(
-      `Bypassing optional auth middleware for SSE endpoint: ${req.path}`
-    );
-    return next();
-  }
-
-  let token: string | undefined;
-
-  // First try to get token from Authorization header
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    token = authHeader.split(" ")[1];
-    logger.debug(
-      `Using token from Authorization header for optional auth: ${req.method} ${req.path}`
-    );
-  }
-  // Then check query parameters for other requests
-  else if (req.query.token) {
-    token = req.query.token as string;
-    logger.debug(
-      `Using token from query parameter for optional auth: ${req.method} ${req.path}`
-    );
-  }
 
-  if (token) {
-    // Handle regular JWT tokens
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.split(" ")[1];
+
     try {
       const secret = process.env.JWT_SECRET;
       if (!secret) {
-        logger.error(
-          "JWT_SECRET is not defined in environment variables for optional auth."
-        );
-        // Proceeding without auth for optional middleware
         return next();
       }
 
-      const decoded = jwt.verify(token, secret) as { id: string };
-      logger.debug(`Optional auth: Token verified for user ID: ${decoded.id}`);
-
-      // Fetch user using UserService
+      const decoded = authTokenService.verifyAccessToken(token);
+      if (decoded.tokenType && decoded.tokenType !== "access") {
+        return next();
+      }
       const user = await userService.findUserById(decoded.id);
 
       if (user) {
-        // Attach user to request (ensure type compatibility)
         req.user = {
-          id: user._id.toString(),
+          id: String(user._id),
+          username: user.username,
           email: user.email,
+          role: user.role || "user",
+          status: user.status || "pending",
+          plan: user.plan || "free",
+          emailVerified: user.emailVerified ?? false,
         };
-        logger.debug(
-          `Optional auth: User ${user._id} identified for ${req.method} ${req.path}`
-        );
-      } else {
-        logger.warn(
-          `Optional auth: JWT decoded for user ${decoded.id}, but user not found.`
-        );
-        // Proceed without req.user
       }
     } catch (error) {
-      // Ignore JWT errors for optional auth, just proceed without authentication
-      logger.warn(
-        `Optional auth failed for ${req.method} ${req.path}: ${error instanceof Error ? error.message : String(error)}`
-      );
+      // Ignore JWT errors for optional auth
     }
-  } else {
-    logger.debug(
-      `Optional auth: No token found for ${req.method} ${req.path}, proceeding without user.`
-    );
   }
 
   next();

@@ -35,7 +35,7 @@ class AIActionSuggester implements IActionSuggester {
         id: action.id,
         name: action.name,
         description: action.description,
-        parameters: action.getParameterDescriptions(),
+        parameters: Object.fromEntries(((action as any).parameters || []).map((p: any) => [p.name, p.description || ''])),
       }));
 
       // Create prompt for AI
@@ -80,13 +80,18 @@ SUGGESTIONS:
 
       // Generate suggestions using AI
       const response = await aiService.generateResponse(
-        prompt,
-        {
-          temperature: 0.3,
-          max_tokens: 1000,
-        },
+        [{ role: "user", content: prompt }],
+        { ...aiService.getParameters(userId), temperature: 0.3, max_tokens: 1000 },
         undefined,
-        userId
+        userId,
+        undefined,
+        undefined,
+        {
+          family: "auxiliary",
+          feature: "ai-action-suggester",
+          userId,
+          sourceService: "AIActionSuggesterService",
+        }
       );
 
       // Extract and parse suggestions
@@ -115,7 +120,7 @@ SUGGESTIONS:
 
               if (action) {
                 suggestions.push({
-                  action,
+                  action: action as any,
                   score: suggestion.relevanceScore,
                   suggestedParameters: suggestion.suggestedParameters,
                   reasoning: suggestion.reasoning,
@@ -142,7 +147,7 @@ SUGGESTIONS:
    * Get all available actions that this suggester can recommend
    */
   getAvailableActions(): IAction[] {
-    return actionManager.getAllActions();
+    return actionManager.getAllActions() as any;
   }
 }
 
@@ -150,4 +155,4 @@ SUGGESTIONS:
 export const aiActionSuggester = new AIActionSuggester();
 
 // Register the suggester with the action manager
-actionManager.registerSuggester("ai-suggester", aiActionSuggester);
+actionManager.registerSuggester("ai-suggester", aiActionSuggester as any);

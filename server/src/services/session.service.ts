@@ -10,6 +10,8 @@ type Session = ISession;
 
 // Constant for the global session ID prefix
 const GLOBAL_USER_SESSION_PREFIX = "global-";
+const TELEGRAM_SESSION_PREFIX = "telegram-";
+const WEAROS_SESSION_PREFIX = "wearos-";
 
 interface SessionAnalytics {
   totalSessions: number;
@@ -53,7 +55,11 @@ class SessionService {
     try {
       const result = await SessionModel.deleteMany({
         lastActivity: { $lt: expirationTime },
-        _id: { $not: { $regex: `^${GLOBAL_USER_SESSION_PREFIX}` } }, // Don't expire global sessions
+        _id: {
+          $not: {
+            $regex: `^(${GLOBAL_USER_SESSION_PREFIX}|${TELEGRAM_SESSION_PREFIX}|${WEAROS_SESSION_PREFIX})`,
+          },
+        }, // Don't expire global, telegram, or Wear OS sessions
       });
       if (result.deletedCount && result.deletedCount > 0) {
         console.log(`Cleaned up ${result.deletedCount} expired sessions.`);
@@ -106,11 +112,98 @@ class SessionService {
     return session;
   }
 
+  // --- Telegram Session Handling ---
+
+  public getTelegramSessionId(userId: string): string {
+    return `${TELEGRAM_SESSION_PREFIX}${userId}`;
+  }
+
+  async ensureTelegramSession(userId: string): Promise<Session> {
+    const telegramSessionId = this.getTelegramSessionId(userId);
+    let session = await this.getSession(telegramSessionId);
+
+    if (!session) {
+      console.log(
+        `Telegram session ${telegramSessionId} not found, creating...`
+      );
+      const sessionData: Partial<Session> = {
+        _id: telegramSessionId,
+        userId: userId,
+        createdAt: new Date(),
+        lastActivity: new Date(),
+        metadata: { title: "Telegram", isTelegram: true },
+      };
+
+      if (databaseService.isConnected()) {
+        try {
+          session = await SessionModel.create(sessionData);
+          console.log(`Telegram session ${telegramSessionId} created in DB.`);
+        } catch (dbError) {
+          console.error("DB error creating telegram session:", dbError);
+          this.sessionsFallback.set(
+            telegramSessionId,
+            sessionData as Session
+          );
+          session = sessionData as Session;
+        }
+      } else {
+        console.warn(
+          "DB disconnected, creating telegram session in fallback memory."
+        );
+        this.sessionsFallback.set(telegramSessionId, sessionData as Session);
+        session = sessionData as Session;
+      }
+    }
+    return session;
+  }
+
+  // --- Wear OS Session Handling ---
+
+  public getWearOsSessionId(userId: string): string {
+    return `${WEAROS_SESSION_PREFIX}${userId}`;
+  }
+
+  async ensureWearOsSession(userId: string): Promise<Session> {
+    const wearOsSessionId = this.getWearOsSessionId(userId);
+    let session = await this.getSession(wearOsSessionId);
+
+    if (!session) {
+      console.log(`Wear OS session ${wearOsSessionId} not found, creating...`);
+      const sessionData: Partial<Session> = {
+        _id: wearOsSessionId,
+        userId,
+        createdAt: new Date(),
+        lastActivity: new Date(),
+        metadata: { title: "Wear OS", isWearOs: true },
+      };
+
+      if (databaseService.isConnected()) {
+        try {
+          session = await SessionModel.create(sessionData);
+          console.log(`Wear OS session ${wearOsSessionId} created in DB.`);
+        } catch (dbError) {
+          console.error("DB error creating Wear OS session:", dbError);
+          this.sessionsFallback.set(wearOsSessionId, sessionData as Session);
+          session = sessionData as Session;
+        }
+      } else {
+        console.warn(
+          "DB disconnected, creating Wear OS session in fallback memory."
+        );
+        this.sessionsFallback.set(wearOsSessionId, sessionData as Session);
+        session = sessionData as Session;
+      }
+    }
+
+    return session;
+  }
+
   // --- CRUD Operations (DB primary, fallback secondary) ---
 
   async createSession(
     userId: string,
-    metadata?: Record<string, any>
+    metadata?: Record<string, any>,
+    folderId?: string | null
   ): Promise<Session> {
     const sessionId = uuidv4(); // Regular non-global session
     console.log(`Attempting to create session ${sessionId} for user ${userId}`);
@@ -144,6 +237,7 @@ class SessionService {
       createdAt: new Date(),
       lastActivity: new Date(),
       metadata,
+      ...(folderId && { folderId }),
     };
 
     let createdSession: Session;
@@ -352,18 +446,31 @@ class SessionService {
   }
 
   // Gets sessions for a user - DB primary, fallback secondary
-  public async getUserSessions(userId: string): Promise<Session[]> {
+  public async getUserSessions(userId: string, limit: number = 10, before?: string): Promise<{ sessions: Session[]; hasMore: boolean; oldestTimestamp: string | null }> {
     // Ensure global session exists for the user first
     await this.ensureGlobalSession(userId);
 
     let dbSessions: Session[] = [];
     if (databaseService.isConnected()) {
       try {
-        dbSessions = (await SessionModel.find({ userId }).lean()) as Session[];
+        const query: any = { userId, deletedAt: { $exists: false } };
+        if (before) {
+          const beforeDate = new Date(before);
+          if (!isNaN(beforeDate.getTime())) {
+            query.lastActivity = { ...query.lastActivity, $lt: beforeDate };
+          }
+        }
+        const fetched = (await SessionModel.find(query).sort({ lastActivity: -1 }).limit(limit + 1).lean()) as Session[];
+        const hasMore = fetched.length > limit;
+        dbSessions = hasMore ? fetched.slice(0, limit) : fetched;
         // Update fallback cache with fetched sessions
         dbSessions.forEach((session) =>
           this.sessionsFallback.set(session._id, session)
         );
+        const oldestTimestamp = dbSessions.length > 0
+          ? new Date(dbSessions[dbSessions.length - 1].lastActivity || dbSessions[dbSessions.length - 1].createdAt).toISOString()
+          : null;
+        return { sessions: dbSessions, hasMore, oldestTimestamp };
       } catch (dbError) {
         console.error(`DB error getting sessions for user ${userId}:`, dbError);
         // Fall through to return fallback if DB fails
@@ -385,10 +492,96 @@ class SessionService {
         const globalFallback = this.sessionsFallback.get(globalSessionId);
         if (globalFallback) fallbackSessions.push(globalFallback);
       }
-      return fallbackSessions;
+      return { sessions: fallbackSessions, hasMore: false, oldestTimestamp: null };
     }
 
-    return dbSessions;
+    return { sessions: dbSessions, hasMore: false, oldestTimestamp: null };
+  }
+
+  // --- Soft Delete Operations ---
+
+  async softDeleteSession(sessionId: string): Promise<boolean> {
+    // Prevent deleting global, telegram, or Wear OS sessions
+    if (
+      sessionId.startsWith(GLOBAL_USER_SESSION_PREFIX) ||
+      sessionId.startsWith(TELEGRAM_SESSION_PREFIX) ||
+      sessionId.startsWith(WEAROS_SESSION_PREFIX)
+    ) {
+      console.warn(`Cannot soft-delete special session ${sessionId}`);
+      return false;
+    }
+
+    let deleted = false;
+    if (databaseService.isConnected()) {
+      try {
+        const result = await SessionModel.updateOne(
+          { _id: sessionId },
+          { $set: { deletedAt: new Date(), lastActivity: new Date() } }
+        );
+        if (result.modifiedCount > 0) {
+          deleted = true;
+          console.log(`Session ${sessionId} soft-deleted in DB.`);
+        }
+      } catch (dbError) {
+        console.error(`DB error soft-deleting session ${sessionId}:`, dbError);
+      }
+    }
+
+    // Remove from fallback cache (soft-deleted sessions shouldn't be in active cache)
+    if (this.sessionsFallback.has(sessionId)) {
+      this.sessionsFallback.delete(sessionId);
+      deleted = true;
+    }
+
+    return deleted;
+  }
+
+  async restoreSession(sessionId: string): Promise<Session | null> {
+    if (!databaseService.isConnected()) {
+      console.warn("DB disconnected, cannot restore session.");
+      return null;
+    }
+
+    try {
+      const session = await SessionModel.findOneAndUpdate(
+        { _id: sessionId, deletedAt: { $exists: true } },
+        { $unset: { deletedAt: "" }, $set: { lastActivity: new Date() } },
+        { new: true }
+      ).lean();
+
+      if (session) {
+        this.sessionsFallback.set(sessionId, session as Session);
+        console.log(`Session ${sessionId} restored.`);
+        return session as Session;
+      }
+
+      console.warn(`Session ${sessionId} not found or not deleted.`);
+      return null;
+    } catch (error) {
+      console.error(`Error restoring session ${sessionId}:`, error);
+      return null;
+    }
+  }
+
+  async getDeletedSessions(userId: string): Promise<Session[]> {
+    if (!databaseService.isConnected()) {
+      console.warn("DB disconnected, cannot fetch deleted sessions.");
+      return [];
+    }
+
+    try {
+      const sessions = await SessionModel.find({
+        userId,
+        deletedAt: { $exists: true },
+      })
+        .sort({ deletedAt: -1 })
+        .limit(50)
+        .lean();
+      return sessions as Session[];
+    } catch (error) {
+      console.error(`Error fetching deleted sessions for user ${userId}:`, error);
+      return [];
+    }
   }
 
   // Removed saveSession, logSessionCreation, getAllSessions as direct DB ops are used
@@ -462,122 +655,6 @@ class SessionService {
       console.error("Error searching sessions by userId pattern:", error);
       return [];
     }
-  }
-
-  /**
-   * Update a session with new metadata
-   */
-  async updateSession(
-    sessionId: string,
-    metadata?: Record<string, any>
-  ): Promise<boolean> {
-    const updateTime = new Date();
-    let updated = false;
-
-    if (databaseService.isConnected()) {
-      try {
-        // Use updateOne directly to avoid type issues with Mongoose documents
-        const result = await SessionModel.updateOne(
-          { _id: sessionId },
-          {
-            $set: {
-              metadata: metadata || {},
-              lastActivity: updateTime,
-            },
-          }
-        );
-
-        if (result.modifiedCount > 0) {
-          updated = true;
-          console.log(`Session ${sessionId} updated in DB.`);
-
-          // Update in-memory fallback with only the essential fields
-          const existingSession = this.sessionsFallback.get(sessionId);
-          if (existingSession) {
-            // Create a new fallback session object with updated fields
-            const updatedFallback = {
-              _id: existingSession._id,
-              userId: existingSession.userId,
-              createdAt: existingSession.createdAt,
-              lastActivity: updateTime,
-              metadata: metadata || existingSession.metadata || {},
-              // Preserve other essential fields
-              ipAddress: existingSession.ipAddress,
-              userAgent: existingSession.userAgent,
-              endTime: existingSession.endTime,
-            } as Session;
-
-            this.sessionsFallback.set(sessionId, updatedFallback);
-          }
-        }
-      } catch (dbError) {
-        console.error(`DB error updating session ${sessionId}:`, dbError);
-      }
-    } else {
-      // Fallback to in-memory if DB is not connected
-      const fallbackSession = this.sessionsFallback.get(sessionId);
-      if (fallbackSession) {
-        // Create a new fallback session object with updated fields
-        const updatedFallback = {
-          _id: fallbackSession._id,
-          userId: fallbackSession.userId,
-          createdAt: fallbackSession.createdAt,
-          lastActivity: updateTime,
-          metadata: metadata || fallbackSession.metadata || {},
-          // Preserve other essential fields
-          ipAddress: fallbackSession.ipAddress,
-          userAgent: fallbackSession.userAgent,
-          endTime: fallbackSession.endTime,
-        } as Session;
-
-        this.sessionsFallback.set(sessionId, updatedFallback);
-        updated = true;
-        console.log(`Session ${sessionId} updated in fallback memory.`);
-      }
-    }
-
-    return updated;
-  }
-
-  /**
-   * Delete a session
-   * Permanent deletion (versus endSession which only marks as ended)
-   */
-  async deleteSession(sessionId: string): Promise<boolean> {
-    let deleted = false;
-
-    // Don't allow deletion of global sessions
-    if (sessionId.startsWith(GLOBAL_USER_SESSION_PREFIX)) {
-      console.warn(
-        `Attempted to delete global session ${sessionId}. Operation denied.`
-      );
-      return false;
-    }
-
-    if (databaseService.isConnected()) {
-      try {
-        const result = await SessionModel.deleteOne({ _id: sessionId });
-        if (result.deletedCount > 0) {
-          deleted = true;
-          console.log(`Session ${sessionId} deleted from DB.`);
-        }
-      } catch (dbError) {
-        console.error(`DB error deleting session ${sessionId}:`, dbError);
-      }
-    }
-
-    // Always remove from fallback map when deleted
-    if (this.sessionsFallback.has(sessionId)) {
-      this.sessionsFallback.delete(sessionId);
-      console.log(`Session ${sessionId} removed from fallback memory.`);
-      deleted = true; // Consider deleted if removed from fallback
-    }
-
-    if (!deleted) {
-      console.warn(`Session ${sessionId} not found to delete.`);
-    }
-
-    return deleted;
   }
 }
 

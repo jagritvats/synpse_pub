@@ -7,7 +7,7 @@ export default function CompanionConfigPage() {
       <div>
         <h3 className="text-lg font-medium">Companion Configuration</h3>
         <p className="text-sm text-gray-500">
-          Customize how Synapse responds to you and set specific goals for your AI companion to focus on.
+          Customize how Synapy responds to you and set specific goals for your AI companion to focus on.
         </p>
       </div>
       <CompanionConfigForm />

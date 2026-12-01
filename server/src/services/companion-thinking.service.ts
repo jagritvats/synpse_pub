@@ -1,29 +1,40 @@
+import { EventEmitter } from "events";
+import { aiService } from "./ai.service";
+import { contextService } from "./context.service";
+import { companionStateService } from "./companion-state.service";
+import { memoryService } from "./memory.service";
+import { socialGraphService } from "./social-graph.service";
+import { knowledgeGraphService } from "./knowledge-graph.service";
+import { loggerFactory } from "../utils/logger.service";
+import { ContextType } from "../interfaces/context-type.enum";
+import { ContextDuration } from "../interfaces/context-duration.enum";
+import { modelEnum } from "../constants/models";
+import {
+  DESIRE_CONTEXT_FALLBACK,
+  PSYCHOLOGY_ANALYSIS_SYSTEM_PROMPT,
+  PSYCHOLOGY_ANALYSIS_RULES,
+  GOAL_UPDATE_SYSTEM_PROMPT,
+  GOAL_UPDATE_RULES,
+  INTEREST_RULES,
+  GOAL_UPDATE_JSON_FORMAT,
+  STRATEGY_SYSTEM_PROMPT,
+  STRATEGY_INSTRUCTIONS,
+  PROACTIVE_IMPULSE_RULES,
+  COMPANION_THOUGHT_GENERATION_PROMPT,
+  COMPANION_THOUGHT_GENERATION_SYSTEM_PROMPT,
+  PREFERENCE_INFERENCE_SYSTEM_PROMPT,
+  PREFERENCE_INFERENCE_RULES,
+} from "../constants/prompts";
 import { v4 as uuidv4 } from "uuid";
 import ThinkingRecord, {
   IThinkingRecord,
 } from "../models/thinking-record.model";
-import {
-  ChatMessageModel,
-  MessageRole,
-  MessageStatus,
-} from "../models/chat.model";
-import { aiService } from "./ai.service";
-import { companionStateService } from "./companion-state.service";
-import { contextService } from "./context.service";
-import { memoryService } from "./memory.service";
-import { summaryService } from "./summary.service";
-import { loggerFactory } from "../utils/logger.service";
-import { ContextType } from "../interfaces/context-type.enum";
-import { ContextDuration } from "../interfaces/context-duration.enum";
 import { databaseService } from "../config/mongodb";
+import { summaryService } from "./summary.service";
+import { userStateService } from "./user-state.service";
 import mongoose from "mongoose";
-import fs from "fs";
-import path from "path";
-// import { SseResponseHelper } from "../utils/sse-response-helper";
-// import { getUserThinking } from "./productivity/thinking.service";
-import { messageProducerService } from "./kafka/message-producer.service";
-import { sseConnections } from "../controllers/chat.controller";
-import { modelEnum } from "../constants/models";
+import { formatTimeContext, formatMessagesWithTime, formatMemoriesWithAge } from "../utils/time-context";
+import { parseLooseJson } from "../utils/json-repair";
 
 // Thought categories - imported from companion-state.service
 export type ThoughtCategory =
@@ -41,6 +52,8 @@ export interface PsychologicalInsight {
   subconscious: string; // Deeper level psychological understanding
   topics: string[];
   sentiment: "positive" | "negative" | "neutral";
+  /** Optional unresolved question the AI wants to investigate via introspection. */
+  openQuestion?: string;
   timestamp: Date;
 }
 
@@ -70,26 +83,19 @@ interface SessionAnalysisCache {
   processingInProgress: boolean;
 }
 
-// Define cache structure
-interface ThoughtCacheEntry {
-  timestamp: number; // When the analysis was created
-  thoughts: string[]; // The recorded thoughts
-  userInput: string; // The user input that triggered the thoughts
-  userId: string; // User ID for reference
-  messageId?: string; // Optional message ID for reference
-}
-
 /**
  * CompanionThinkingService handles the AI's meta-cognitive processes
- * including psychological analysis, goal management, and strategic planning
+ * including psychological analysis, goal management, and strategic planning.
+ *
+ * Extends EventEmitter purely additively so external consumers (e.g. the
+ * companion bridge) can subscribe to proactivity without changing any existing
+ * behavior — emit-with-no-listeners is a no-op. Emitted events:
+ *   - "proactiveImpulse" { userId, impulses } — the contemplative loop decided
+ *     the companion wants to bring something up unprompted.
  */
-class CompanionThinkingService {
+class CompanionThinkingService extends EventEmitter {
   private logger = loggerFactory.getLogger("CompanionThinkingService");
   private enabled: boolean = true; // Flag to enable/disable thinking service
-  private cacheLifetime: number = 60 * 60 * 1000; // Cache entries for 1 hour
-  private cache: Map<string, ThoughtCacheEntry[]> = new Map(); // sessionId -> thought entries
-  private forceSync: boolean = false; // Force synchronous processing (for testing)
-  private notifyClients: boolean = true; // Whether to notify clients of state changes via SSE
 
   // Cache for recent session analyses to prevent duplicate processing
   private sessionAnalysisCache: Map<string, SessionAnalysisCache> = new Map();
@@ -99,18 +105,23 @@ class CompanionThinkingService {
 
   // Track currently processing sessions to prevent duplicate analysis requests
   private sessionsBeingProcessed: Set<string> = new Set();
+  /** turnId of the in-flight thinking pass per session — used so internal LLM
+   * calls can stamp their traces with the same correlation id. */
+  private sessionTurnIds: Map<string, string> = new Map();
+
+  // Counter for people extraction (run every 3rd thinking cycle per session)
+  private peopleExtractionCounters: Map<string, number> = new Map();
+  private preferenceInferenceCounters: Map<string, number> = new Map();
+  // Counter for throttling thinking-loop-triggered introspection per session
+  private introspectionCounters: Map<string, number> = new Map();
 
   constructor() {
+    super();
     // Start periodic cleanup of cache
     setInterval(() => this.cleanupSessionCache(), 30 * 60 * 1000); // Run every 30 minutes
     this.logger.info(
       "CompanionThinkingService initialized with caching and async processing"
     );
-
-    // Set defaults from environment if available
-    this.enabled = process.env.DISABLE_COMPANION_THINKING !== "true";
-    this.forceSync = process.env.FORCE_SYNC_THINKING === "true";
-    this.notifyClients = process.env.DISABLE_THINKING_NOTIFICATIONS !== "true";
   }
 
   /**
@@ -152,45 +163,30 @@ class CompanionThinkingService {
   ): Promise<IThinkingRecord | null> {
     const startTime = Date.now();
     try {
-      // First check if database is connected
       if (!databaseService.isConnected()) {
-        // Try to connect if not already connected
-        try {
-          this.logger.info(
-            `Database not connected, attempting connection before storing thinking record`
-          );
-          await databaseService.connect();
-
-          // Verify connection was successful
-          if (!databaseService.isConnected()) {
-            this.logger.error(
-              `Failed to connect to database after attempt, cannot store thinking record`
-            );
-            return null;
-          }
-
-          this.logger.info(
-            `Successfully connected to database for storing thinking record`
-          );
-        } catch (connectionError) {
-          this.logger.error(
-            `Failed to connect to database for storing thinking record: ${connectionError}`
-          );
-          return null;
-        }
+        this.logger.warn(
+          `Database not connected, skipping thinking record storage for user ${userId}, session ${sessionId}`
+        );
+        return null;
       }
 
-      // Create a new thinking record document
+      this.logger.debug(
+        `Creating thinking record for database storage: userId=${userId}, sessionId=${sessionId}`
+      );
+      this.logger.debug(
+        `Insight analysis length: ${insight.analysis.length} chars, subconscious length: ${insight.subconscious.length} chars`
+      );
+
       const thinkingRecord = new ThinkingRecord({
         userId,
         sessionId,
+        timestamp: new Date(),
         analysis: insight.analysis,
         subconscious: insight.subconscious,
         topics: insight.topics,
         sentiment: insight.sentiment,
-        goals,
         strategy,
-        timestamp: new Date(),
+        goals,
         messageId,
         metadata: {
           ...metadata,
@@ -231,26 +227,11 @@ class CompanionThinkingService {
     maxAgeMinutes: number = 10
   ): Promise<IThinkingRecord | null> {
     try {
-      // Verify database connectivity
       if (!databaseService.isConnected()) {
-        try {
-          this.logger.info(
-            `Database not connected, attempting connection before getting thinking record`
-          );
-          await databaseService.connect();
-
-          if (!databaseService.isConnected()) {
-            this.logger.warn(
-              `Failed to connect to database after attempt, cannot retrieve thinking record for session ${sessionId}`
-            );
-            return null;
-          }
-        } catch (connectionError) {
-          this.logger.error(
-            `Failed to connect to database for retrieving thinking record: ${connectionError}`
-          );
-          return null;
-        }
+        this.logger.warn(
+          `Database not connected, cannot retrieve thinking record for session ${sessionId}`
+        );
+        return null;
       }
 
       const cutoffTime = new Date();
@@ -351,7 +332,9 @@ class CompanionThinkingService {
     sessionId: string,
     userInput: string,
     messageId: string | undefined,
-    recentMessages: Array<{ role: string; content: string }> = []
+    recentMessages: Array<{ role: string; content: string }> = [],
+    activeActivity?: any,
+    turnId?: string
   ): Promise<boolean> {
     if (!this.enabled) return false;
 
@@ -366,170 +349,74 @@ class CompanionThinkingService {
     try {
       // Mark session as being processed
       this.sessionsBeingProcessed.add(sessionId);
+      if (turnId) this.sessionTurnIds.set(sessionId, turnId);
 
-      // Check if we should use Kafka for async processing
-      const useKafka = process.env.ENABLE_KAFKA !== "false" && !this.forceSync;
+      // Determine if we should process synchronously
+      const shouldProcessSync =
+        await this.shouldProcessSynchronously(sessionId);
 
-      if (useKafka) {
-        try {
-          // Import dynamically to avoid circular dependencies
-          const {
-            messageProducerService,
-          } = require("./kafka/message-producer.service");
-
-          // Queue the context analysis request
-          const requestId = await messageProducerService.queueContextAnalysis(
-            userId,
-            sessionId,
-            userInput,
-            messageId,
-            recentMessages,
-            { requiresResponse: false }
+      if (shouldProcessSync) {
+        this.logger.info(
+          `Processing thinking synchronously for session ${sessionId}`
+        );
+        // Direct processing - not ideal for frontend responsiveness, but needed in some cases
+        const result = await this.processAndInjectThinking(
+          userId,
+          sessionId,
+          userInput,
+          messageId,
+          recentMessages,
+          activeActivity
+        );
+        return result;
+      } else {
+        // Check if we should process a new analysis at all
+        if (!this.shouldProcessNewAnalysis(sessionId)) {
+          this.logger.debug(
+            `Skipping analysis for session ${sessionId} (recent analysis exists)`
           );
+          return false;
+        }
 
-          this.logger.info(
-            `Queued context analysis via Kafka with request ID ${requestId}`
-          );
+        // Process asynchronously
+        this.logger.info(
+          `Processing thinking asynchronously for session ${sessionId}`
+        );
 
-          // Return true to indicate processing has started
-          return true;
-        } catch (error) {
+        // Set processing flag in cache
+        this._markSessionAsProcessing(sessionId, userId);
+
+        // Start analysis in the background without awaiting
+        this.processAnalysisAsync(
+          userId,
+          sessionId,
+          userInput,
+          messageId,
+          recentMessages,
+          activeActivity
+        ).catch((err) => {
           this.logger.error(
-            `Error queueing context analysis via Kafka: ${error}`
+            `Error in async analysis for session ${sessionId}: ${err}`
           );
-          this.logger.info(`Falling back to synchronous processing`);
-          // Fall through to synchronous processing
-        }
+          // Make sure we clean up the processing flags even on error
+          this._clearSessionProcessingState(sessionId);
+        });
+
+        return true;
       }
-
-      // Process synchronously if Kafka is not available or disabled
-      return await this.doProcessThinking(
-        userId,
-        sessionId,
-        userInput,
-        messageId,
-        recentMessages
-      );
-    } finally {
-      // Ensure we always remove from processing set
-      this.sessionsBeingProcessed.delete(sessionId);
-    }
-  }
-
-  /**
-   * Process thinking for a session (implementation)
-   */
-  async doProcessThinking(
-    userId: string,
-    sessionId: string,
-    userInput: string,
-    messageId: string | undefined,
-    recentMessages: Array<{ role: string; content: string }> = []
-  ): Promise<boolean> {
-    try {
-      this.logger.info(
-        `Processing thinking for session ${sessionId}, message: ${messageId || "unknown"}`
-      );
-
-      // Check if we should process a new analysis at all
-      if (!this.shouldProcessNewAnalysis(sessionId)) {
-        this.logger.debug(
-          `Skipping analysis for session ${sessionId} (recent analysis exists)`
-        );
-        return false;
-      }
-
-      // Set processing flag in cache
-      this._markSessionAsProcessing(sessionId, userId);
-
-      // 1. Get user input and recent messages
-      const recentMessagesForAnalysis =
-        recentMessages.length > 0
-          ? recentMessages.map(
-              (msg) =>
-                new ChatMessageModel({
-                  role: msg.role as MessageRole,
-                  content: msg.content,
-                  id: uuidv4(),
-                  sessionId,
-                  status: "completed" as MessageStatus,
-                  timestamp: new Date().toISOString(),
-                })
-            )
-          : await this._getRecentMessages(sessionId);
-
-      // 2. Analyze the content using AI
-      const thoughts = await this._analyzeContent(
-        userId,
-        userInput,
-        recentMessagesForAnalysis,
-        messageId
-      );
-
-      if (!thoughts || thoughts.length === 0) {
-        this.logger.warn(
-          `No thoughts generated for message in session ${sessionId}`
-        );
-        return false;
-      }
-
-      // 3. Record thoughts to the companion state
-      let recordedAtLeastOne = false;
-      for (const thoughtText of thoughts) {
-        try {
-          // Each thought is now just a string, so we need to process it
-          await companionStateService.addThought(
-            userId,
-            thoughtText, // The text is now directly the thought
-            "reflection", // Default category
-            3, // Medium importance
-            {
-              messageId,
-              sessionId,
-              isInferred: true,
-            }
-          );
-          recordedAtLeastOne = true;
-        } catch (err) {
-          this.logger.error(`Error adding thought to companion state: ${err}`);
-        }
-      }
-
-      // 4. Update the cache with the result
-      this._cacheAnalysisResult(sessionId, userInput, messageId, thoughts);
-
-      // 5. Notify clients of state changes via SSE if needed
-      if (
-        this.notifyClients &&
-        sseConnections[sessionId] &&
-        recordedAtLeastOne
-      ) {
-        try {
-          sseConnections[sessionId].send(
-            {
-              type: "companionThinking",
-              thoughtsAdded: thoughts.length,
-              messageId,
-            },
-            "stateUpdate"
-          );
-        } catch (sseErr) {
-          this.logger.error(`Error sending SSE update: ${sseErr}`);
-        }
-      }
-
-      this.logger.info(
-        `Processed thinking for session ${sessionId}: ${thoughts.length} thoughts`
-      );
-      return recordedAtLeastOne;
     } catch (error) {
       this.logger.error(
-        `Error processing thinking for session ${sessionId}: ${error}`
+        `Error in processThinking for session ${sessionId}: ${error}`
       );
       return false;
     } finally {
-      // Clear the processing flag
-      this._clearSessionProcessingState(sessionId);
+      // Clear the processing flag unless we're doing async processing
+      // (async processing clears its own flag when done)
+      const cacheEntry = this.sessionAnalysisCache.get(sessionId);
+      if (!cacheEntry?.processingInProgress) {
+        this.sessionsBeingProcessed.delete(sessionId);
+        this.sessionTurnIds.delete(sessionId);
+      }
     }
   }
 
@@ -564,6 +451,7 @@ class CompanionThinkingService {
       cacheEntry.processingInProgress = false;
     }
     this.sessionsBeingProcessed.delete(sessionId);
+    this.sessionTurnIds.delete(sessionId);
   }
 
   /**
@@ -608,7 +496,8 @@ class CompanionThinkingService {
     sessionId: string,
     userInput: string,
     messageId: string | undefined,
-    recentMessages: Array<{ role: string; content: string }> = []
+    recentMessages: Array<{ role: string; content: string }> = [],
+    activeActivity?: any
   ): Promise<void> {
     this.logger.debug(
       `Starting async analysis for user ${userId}, session ${sessionId}`
@@ -621,7 +510,8 @@ class CompanionThinkingService {
         sessionId,
         userInput,
         messageId,
-        recentMessages
+        recentMessages,
+        activeActivity
       );
 
       this.logger.info(
@@ -653,7 +543,8 @@ class CompanionThinkingService {
     sessionId: string,
     userInput: string,
     messageId: string | undefined,
-    recentMessages: Array<{ role: string; content: string }> = []
+    recentMessages: Array<{ role: string; content: string }> = [],
+    activeActivity?: any
   ): Promise<boolean> {
     const startTime = Date.now();
     this.logger.info(
@@ -667,7 +558,9 @@ class CompanionThinkingService {
       const insight = await this.analyzeUserPsychology(
         userId,
         userInput,
-        recentMessages
+        recentMessages,
+        activeActivity,
+        sessionId
       );
       const analysisTime = Date.now() - analysisStartTime;
       this.logger.debug(
@@ -689,29 +582,21 @@ class CompanionThinkingService {
       const goalsTime = Date.now() - goalsStartTime;
       this.logger.debug(`Retrieved AI goals in ${goalsTime}ms`);
 
-      // Update goals based on insights
+      // Update goals and generate strategy in a single call
       this.logger.debug(
-        `Updating AI goals based on insights for user ${userId}`
+        `Updating AI goals and generating strategy for user ${userId}`
       );
       const goalUpdateStartTime = Date.now();
-      const { goals: updatedGoals } = await this.updateAIGoals(
+      const { goals: updatedGoals, strategy } = await this.updateAIGoals(
         userId,
         insight,
-        currentGoals
+        currentGoals,
+        recentMessages,
+        activeActivity,
+        sessionId
       );
       const goalUpdateTime = Date.now() - goalUpdateStartTime;
-      this.logger.debug(`Updated AI goals in ${goalUpdateTime}ms`);
-
-      // Generate interaction strategy based on insights and goals
-      this.logger.debug(`Generating interaction strategy for user ${userId}`);
-      const strategyStartTime = Date.now();
-      const strategy = await this._generateInteractionStrategy(
-        userId,
-        insight,
-        updatedGoals
-      );
-      const strategyTime = Date.now() - strategyStartTime;
-      this.logger.debug(`Generated interaction strategy in ${strategyTime}ms`);
+      this.logger.debug(`Updated AI goals and strategy in ${goalUpdateTime}ms`);
 
       // Store in database
       this.logger.debug(
@@ -747,6 +632,59 @@ class CompanionThinkingService {
       );
       const cacheTime = Date.now() - cacheStartTime;
       this.logger.debug(`Updated session cache in ${cacheTime}ms`);
+
+      // Extract people mentions every 3rd thinking cycle (non-blocking)
+      const extractionCount =
+        (this.peopleExtractionCounters.get(sessionId) || 0) + 1;
+      this.peopleExtractionCounters.set(sessionId, extractionCount);
+      if (extractionCount % 5 === 0) {
+        socialGraphService
+          .extractPeopleFromText(userId, userInput, recentMessages)
+          .catch((err) =>
+            this.logger.warn(`People extraction failed: ${err}`)
+          );
+
+        // Extract concepts/ideas/topics + relationships into the knowledge
+        // graph in the same cadence (separate call: different output schema).
+        socialGraphService
+          .getTopPeople(userId, 15)
+          .then((people) =>
+            knowledgeGraphService.extractGraphFromText(
+              userId,
+              userInput,
+              recentMessages,
+              { peopleHints: people.map((p: any) => ({ name: p.name })) }
+            )
+          )
+          .catch((err) =>
+            this.logger.warn(`Knowledge graph extraction failed: ${err}`)
+          );
+      }
+
+      // Generate a genuine companion thought (non-blocking)
+      this._generateCompanionThought(userId, insight).catch((err: any) =>
+        this.logger.debug(`Companion thought generation failed: ${err}`)
+      );
+
+      // Generate companion reflection artifact (non-blocking)
+      this._maybeGenerateReflection(userId, sessionId, insight, recentMessages).catch(
+        (err: any) => this.logger.debug(`Reflection generation check failed: ${err}`)
+      );
+
+      // Infer communication preferences every 10th cycle (non-blocking)
+      const prefCount = (this.preferenceInferenceCounters.get(sessionId) || 0) + 1;
+      this.preferenceInferenceCounters.set(sessionId, prefCount);
+      if (prefCount % 10 === 0 && recentMessages.length >= 20) {
+        this._inferCommunicationPreferences(userId, recentMessages).catch(
+          (err: any) => this.logger.debug(`Preference inference failed: ${err}`)
+        );
+      }
+
+      // Auto-trigger focused introspection when the analysis surfaced an open
+      // question (throttled, non-blocking, gated by admin settings).
+      this._maybeTriggerIntrospection(userId, sessionId, insight).catch(
+        (err: any) => this.logger.debug(`Introspection trigger check failed: ${err}`)
+      );
 
       const totalTime = Date.now() - startTime;
       this.logger.info(
@@ -821,41 +759,79 @@ class CompanionThinkingService {
 
       // Try to get the most recent thinking record directly from DB first
       let recentRecord = null;
-      // First check if database is connected, and try to connect if it's not
-      let isDbConnected = databaseService.isConnected();
-      if (!isDbConnected) {
-        try {
-          this.logger.info(
-            `Database not connected, attempting connection before retrieving thinking record`
-          );
-          await databaseService.connect();
-          isDbConnected = databaseService.isConnected();
-          this.logger.info(
-            `Database connection result: ${isDbConnected ? "connected" : "failed"}`
-          );
-        } catch (connectionError) {
-          this.logger.error(
-            `Failed to connect to database: ${connectionError}`
-          );
-        }
-      }
+      if (databaseService.isConnected()) {
+        recentRecord = await this.getRecentThinkingRecord(sessionId);
 
-      if (isDbConnected) {
-        try {
-          recentRecord = await this.getRecentThinkingRecord(sessionId);
+        if (recentRecord) {
+          this.logger.info(
+            `Using most recent thinking record from database for session ${sessionId} from ${recentRecord.timestamp}`
+          );
 
-          if (recentRecord) {
+          this.logger.debug(
+            `DB record analysis length: ${recentRecord.analysis.length}, subconscious length: ${recentRecord.subconscious.length}`
+          );
+
+          // Create meta-thinking object from database record
+          const metaThinking = {
+            psychologicalInsight: {
+              analysis: recentRecord.analysis,
+              subconscious: recentRecord.subconscious,
+              topics: recentRecord.topics,
+              sentiment: recentRecord.sentiment as
+                | "positive"
+                | "negative"
+                | "neutral",
+            },
+            aiGoals: recentRecord.goals.map((g) => ({
+              goal: g.goal,
+              priority: g.priority,
+            })),
+            strategy: recentRecord.strategy,
+            fromDatabase: true,
+            recentMemories: recentMemories.map((item) => ({
+              content: item.memory?.text || "",
+              relevance: item.score ? Math.round(item.score * 100) : 0,
+            })),
+            companionState: stateContext,
+          };
+
+          this.logger.debug(
+            `Created meta-thinking object with ${recentMemories.length} memories`
+          );
+
+          // Inject into context
+          const contextResult = await contextService.injectContext(
+            userId,
+            ContextType.AI_THINKING,
+            ContextDuration.SHORT_TERM,
+            metaThinking,
+            "companion-thinking",
+            {
+              isAIMetaThinking: true,
+              timestamp: new Date().toISOString(),
+              fromDatabase: true,
+              recordTime: recentRecord.timestamp.toISOString(),
+              analysisLength: recentRecord.analysis.length,
+              subconscious_length: recentRecord.subconscious.length,
+              memoriesIncluded: recentMemories.length,
+              companionStateIncluded: true,
+            }
+          );
+
+          if (contextResult) {
             this.logger.info(
-              `Using most recent thinking record from database for session ${sessionId} from ${recentRecord.timestamp}`
+              `Successfully injected database thinking record for session ${sessionId}`
             );
 
-            this.logger.debug(
-              `DB record analysis length: ${recentRecord.analysis.length}, subconscious length: ${recentRecord.subconscious.length}`
-            );
-
-            // Create meta-thinking object from database record
-            const metaThinking = {
-              psychologicalInsight: {
+            // Also update the cache for future use
+            this.updateSessionCache(
+              sessionId,
+              userId,
+              {
+                id: recentRecord._id
+                  ? (recentRecord._id as mongoose.Types.ObjectId).toString()
+                  : uuidv4(),
+                userId: recentRecord.userId,
                 analysis: recentRecord.analysis,
                 subconscious: recentRecord.subconscious,
                 topics: recentRecord.topics,
@@ -863,88 +839,15 @@ class CompanionThinkingService {
                   | "positive"
                   | "negative"
                   | "neutral",
+                timestamp: recentRecord.timestamp,
               },
-              aiGoals: recentRecord.goals.map((g) => ({
-                goal: g.goal,
-                priority: g.priority,
-              })),
-              strategy: recentRecord.strategy,
-              myThoughts: `As their companion, I notice: ${recentRecord.analysis} Their underlying motivations might include: ${recentRecord.subconscious}`,
-              fromDatabase: true,
-              recentMemories: recentMemories.map((item) => ({
-                content: item.memory?.text || "",
-                relevance: item.score ? Math.round(item.score * 100) : 0,
-              })),
-              companionState: stateContext,
-            };
-
-            this.logger.debug(
-              `Created meta-thinking object with myThoughts length: ${metaThinking.myThoughts.length} and ${recentMemories.length} memories`
+              recentRecord.goals,
+              recentRecord.strategy
             );
 
-            // Inject into context
-            const contextResult = await contextService.injectContext(
-              userId,
-              ContextType.AI_THINKING,
-              ContextDuration.SHORT_TERM,
-              metaThinking,
-              "companion-thinking",
-              {
-                isAIMetaThinking: true,
-                timestamp: new Date().toISOString(),
-                fromDatabase: true,
-                recordTime: recentRecord.timestamp.toISOString(),
-                analysisLength: recentRecord.analysis.length,
-                subconscious_length: recentRecord.subconscious.length,
-                myThoughtsLength: metaThinking.myThoughts.length,
-                memoriesIncluded: recentMemories.length,
-                companionStateIncluded: true,
-              }
-            );
-
-            if (contextResult) {
-              this.logger.info(
-                `Successfully injected database thinking record for session ${sessionId}`
-              );
-
-              // Also update the cache for future use
-              this.updateSessionCache(
-                sessionId,
-                userId,
-                {
-                  id: recentRecord._id
-                    ? (recentRecord._id as mongoose.Types.ObjectId).toString()
-                    : uuidv4(),
-                  userId: recentRecord.userId,
-                  analysis: recentRecord.analysis,
-                  subconscious: recentRecord.subconscious,
-                  topics: recentRecord.topics,
-                  sentiment: recentRecord.sentiment as
-                    | "positive"
-                    | "negative"
-                    | "neutral",
-                  timestamp: recentRecord.timestamp,
-                },
-                recentRecord.goals,
-                recentRecord.strategy
-              );
-
-              return true;
-            }
-          } else {
-            this.logger.info(
-              `No recent thinking record found in database for session ${sessionId}`
-            );
+            return true;
           }
-        } catch (dbError) {
-          this.logger.error(
-            `Error retrieving thinking record from database: ${dbError}`
-          );
         }
-      } else {
-        this.logger.warn(
-          `Database not connected, skipping DB record retrieval for thinking`
-        );
       }
 
       // If no record in DB or DB is down, check cache
@@ -972,7 +875,6 @@ class CompanionThinkingService {
             priority: g.priority,
           })),
           strategy: cacheEntry.strategy,
-          myThoughts: `As their companion, I notice: ${cacheEntry.insight.analysis} Their underlying motivations might include: ${cacheEntry.insight.subconscious}`,
           fromCache: true,
           recentMemories: recentMemories.map((item) => ({
             content: item.memory?.text || "",
@@ -982,7 +884,7 @@ class CompanionThinkingService {
         };
 
         this.logger.debug(
-          `Created meta-thinking object from cache with myThoughts length: ${metaThinking.myThoughts.length} and ${recentMemories.length} memories`
+          `Created meta-thinking object from cache with ${recentMemories.length} memories`
         );
 
         // Inject into context
@@ -999,7 +901,6 @@ class CompanionThinkingService {
             cacheTime: cacheEntry.lastAnalysisTime.toISOString(),
             analysisLength: cacheEntry.insight.analysis.length,
             subconscious_length: cacheEntry.insight.subconscious.length,
-            myThoughtsLength: metaThinking.myThoughts.length,
             memoriesIncluded: recentMemories.length,
             companionStateIncluded: true,
           }
@@ -1030,7 +931,9 @@ class CompanionThinkingService {
   async analyzeUserPsychology(
     userId: string,
     userInput: string,
-    recentMessages: Array<{ role: string; content: string }> = []
+    recentMessages: Array<{ role: string; content: string }> = [],
+    activeActivity?: any,
+    sessionId?: string
   ): Promise<PsychologicalInsight | null> {
     if (!this.enabled) return null;
 
@@ -1045,6 +948,25 @@ class CompanionThinkingService {
         );
       }
 
+      // Fetch previous analysis to avoid repeating the same observations
+      let previousAnalysisContext = "";
+      if (sessionId) {
+        try {
+          const prevRecord = await this.getRecentThinkingRecord(sessionId, 30);
+          if (prevRecord) {
+            const prevAnalysis = prevRecord.analysis?.substring(0, 300) || "";
+            const prevSubconscious = prevRecord.subconscious?.substring(0, 300) || "";
+            previousAnalysisContext = `
+        YOUR PREVIOUS ANALYSIS (do NOT repeat this — focus on what's NEW or CHANGED):
+        Previous insight: ${prevAnalysis}
+        Previous subconscious read: ${prevSubconscious}
+        Previous topics: ${prevRecord.topics?.join(", ") || "none"}`;
+          }
+        } catch {
+          // Non-critical, continue without previous analysis
+        }
+      }
+
       // Get user summary from summary service if available
       const userSummary = await summaryService.generateUserSummary(
         userId,
@@ -1052,12 +974,17 @@ class CompanionThinkingService {
         false // Use async mode
       );
 
-      // Get relevant memories for context (similar to context service approach)
+      // Get relevant memories for context (activity-aware when in RP)
+      const isInActivity = activeActivity?.type === "roleplay";
       const recentMemories = await memoryService.getRelevantMemories(
         userId,
         userInput, // Use the current user input as the query
         5, // Limit to a small number of relevant memories
-        { filterByActivity: false, includeDeleted: false }
+        {
+          filterByActivity: isInActivity,
+          activeActivityId: isInActivity ? activeActivity?._id?.toString() : undefined,
+          includeDeleted: false,
+        }
       );
 
       const memoriesContext =
@@ -1065,7 +992,7 @@ class CompanionThinkingService {
           ? `RECENT MEMORIES (${recentMemories.length} memories):\n${recentMemories
               .map(
                 (m, i) =>
-                  `[${i + 1}] ${m.memory?.text || ""} (Relevance: ${m.score ? Math.round(m.score * 100) : "N/A"}%)`
+                  `[${i + 1}] ${m.memory?.text || ""} (${m.score ? Math.round(m.score * 100) : "N/A"}%)`
               )
               .join("\n")}`
           : "No relevant memories available.";
@@ -1073,6 +1000,7 @@ class CompanionThinkingService {
       // Get companion state for deeper context
       const companionState =
         await companionStateService.getOrCreateCompanionState(userId);
+      const userTimezone = await userStateService.getUserTimezone(userId);
       //   const relationshipContext = companionState.userRelationship
       //     ? `User Relationship: ${companionState.userRelationship}`
       //     : "Relationship not established yet.";
@@ -1100,45 +1028,55 @@ class CompanionThinkingService {
 
       const desireContext = userStatedDesires
         ? `User's stated expectations/desires: "${userStatedDesires}"`
-        : "not explicitly stated.";
+        : DESIRE_CONTEXT_FALLBACK;
 
       // Format recent conversation with better structure
       const conversationContext =
         recentMessages.length > 0
-          ? `RECENT CONVERSATION (${recentMessages.length} messages):\n${recentMessages.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n")}`
+          ? `RECENT CONVERSATION (${recentMessages.length} messages):\n${formatMessagesWithTime(recentMessages, userTimezone)}`
           : "No recent conversation history available.";
 
       this.logger.debug(
         `Building psychology analysis prompt with ${userSummary ? "user summary" : "no user summary"} and ${recentMemories.length} memories`
       );
 
+      // Build scene awareness context for roleplay (gentle, not mechanical)
+      let sceneAwarenessContext = "";
+      if (activeActivity?.type === "roleplay" && activeActivity?.state?.data) {
+        const rpData = activeActivity.state.data;
+        sceneAwarenessContext = `
+        CREATIVE CONTEXT:
+        Note: You and your companion are currently immersed in a roleplay together.
+        Scenario: ${rpData.scenario || "Unknown"}. They're playing ${rpData.userCharacter || "a character"}, you're playing ${rpData.aiCharacter || "a character"}.
+        The scene is currently ${rpData.currentScene || "unfolding"}${rpData.mood ? ` with a ${rpData.mood} atmosphere` : ""}.
+        Consider what their creative choices, the characters they gravitate toward, and their engagement
+        with this narrative might reveal about their actual emotional state, needs, and interests.
+        Don't analyze the fiction — analyze the person through the fiction.
+        `;
+      }
+
       // Build analysis prompt
-      const prompt = ` You need to perform a psychological analysis of your companion based on their input, history, and memories,
+      const prompt = `${formatTimeContext(userTimezone)}
+
+        You need to perform a psychological analysis of your companion based on their input, history, and memories,
         focusing on what might be motivating them, any underlying needs or concerns you detect.
-                
+
         COMPANION SUMMARY:
         ${userSummary || "Limited information available."}
-        
+
         ${emotionContext}
-        
+
         ${desireContext}
-        
+        ${sceneAwarenessContext}
         ${memoriesContext.substring(0, 1000)}
-        
+
         ${conversationContext.substring(0, 1000)}
-        
+        ${previousAnalysisContext}
+
         CURRENT COMPANION INPUT:
         "${userInput}"
-        
-        IMPORTANT: Respond with ONLY a JSON object containing these fields:
-        {
-          "analysis": "A psychological interpretation of their message and needs",
-          "subconscious": "Your assessment of potential subconscious motivations",
-          "topics": ["1-3 psychological topics or themes present"],
-          "sentiment": "positive, negative, or neutral"
-        }
-        
-        Omit any introduction, explanation, or markdown formatting. Your entire response must be a single valid JSON object.
+
+        ${PSYCHOLOGY_ANALYSIS_RULES}
       `;
 
       this.logger.debug(
@@ -1149,9 +1087,18 @@ class CompanionThinkingService {
 
       const response = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 400, temperature: 0.6 },
-        "You are a psychological analyst with expertise in understanding human needs and motivations.",
-        userId
+        { model: modelEnum.gemma3o4b, max_tokens: 400, temperature: 0.75 },
+        PSYCHOLOGY_ANALYSIS_SYSTEM_PROMPT,
+        userId,
+        {
+          family: "thinking",
+          feature: "thinking-psychology",
+          userId,
+          sessionId,
+          sourceService: "CompanionThinkingService",
+          turnId: this.sessionTurnIds.get(sessionId),
+          async: true,
+        }
       );
 
       this.logger.debug(`Raw psychology analysis response: ${response.text}`);
@@ -1208,6 +1155,12 @@ class CompanionThinkingService {
           parsedResponse.sentiment === "negative"
             ? parsedResponse.sentiment
             : "neutral",
+        openQuestion:
+          typeof parsedResponse.openQuestion === "string" &&
+          parsedResponse.openQuestion.trim() &&
+          parsedResponse.openQuestion.trim().toLowerCase() !== "null"
+            ? parsedResponse.openQuestion.trim()
+            : undefined,
         timestamp: new Date(),
       };
 
@@ -1225,6 +1178,73 @@ class CompanionThinkingService {
       this.logger.error(`Error analyzing user psychology: ${error}`);
       return null;
     }
+  }
+
+  /**
+   * If the latest analysis flagged an open question, run a focused memory
+   * introspection — but only when enabled in admin settings and not more often
+   * than the configured cadence (per session). Fully non-blocking.
+   * @private
+   */
+  private async _maybeTriggerIntrospection(
+    userId: string,
+    sessionId: string,
+    insight: PsychologicalInsight
+  ): Promise<void> {
+    const openQuestion = insight.openQuestion?.trim();
+    if (!openQuestion) return;
+
+    const { introspectionService } = await import("./introspection.service");
+    const config = await introspectionService.getConfig();
+    if (config.enabled === false || config.thinkingTriggerEnabled === false) {
+      return;
+    }
+
+    const cadence = Math.max(1, config.thinkingTriggerEveryNCycles || 5);
+    const count = (this.introspectionCounters.get(sessionId) || 0) + 1;
+    this.introspectionCounters.set(sessionId, count);
+    if (count % cadence !== 0) {
+      this.logger.debug(
+        `Introspection throttled for session ${sessionId} (cycle ${count}/${cadence})`
+      );
+      return;
+    }
+
+    this.logger.info(
+      `Thinking loop triggering introspection for user ${userId}: "${openQuestion.substring(0, 100)}"`
+    );
+
+    const userTimezone = await userStateService
+      .getUserTimezone(userId)
+      .catch((): string | undefined => undefined);
+
+    introspectionService
+      .run(
+        userId,
+        { purpose: openQuestion, trigger: "thinking", sessionId },
+        { timezone: userTimezone }
+      )
+      .then((result) => {
+        if (result.summary) {
+          // Surface the recollection into the next prompt via context.
+          return contextService.injectContext(
+            userId,
+            ContextType.INTROSPECTION,
+            ContextDuration.SHORT_TERM,
+            {
+              purpose: result.purpose,
+              summary: result.summary,
+              keyFindings: result.keyFindings,
+              confidence: result.confidence,
+            },
+            "companion-thinking",
+            { trigger: "thinking", timestamp: new Date().toISOString() }
+          );
+        }
+      })
+      .catch((err) =>
+        this.logger.debug(`Thinking-triggered introspection failed: ${err}`)
+      );
   }
 
   /**
@@ -1343,14 +1363,20 @@ class CompanionThinkingService {
   async updateAIGoals(
     userId: string,
     insight: PsychologicalInsight,
-    existingGoals: Array<{ goal: string; priority: number; progress: number }>
+    existingGoals: Array<{ goal: string; priority: number; progress: number }>,
+    recentMessages: Array<{ role: string; content: string }> = [],
+    activeActivity?: any,
+    sessionId?: string
   ): Promise<{
     updated: boolean;
     goals: Array<{ goal: string; priority: number; progress: number }>;
+    strategy: string;
   }> {
+    const defaultStrategy = "Focus on being helpful and empathetic while listening carefully to the companion's needs.";
     if (!this.enabled) {
-      return { updated: false, goals: existingGoals };
+      return { updated: false, goals: existingGoals, strategy: defaultStrategy };
     }
+    const userTimezone = await userStateService.getUserTimezone(userId);
 
     try {
       this.logger.debug(`Updating AI goals for user ${userId}`);
@@ -1362,66 +1388,140 @@ class CompanionThinkingService {
         false // Use async mode
       );
 
-      // Format existing goals for the prompt
+      // Get user-defined goals so AI can avoid duplicating them
+      let userDefinedGoalsContext = "";
+      try {
+        const userGoals = await userStateService.getUserGoals(userId);
+        if (userGoals.length > 0) {
+          userDefinedGoalsContext = `\nUSER-DEFINED GOALS (already set by user — do NOT duplicate these):\n${userGoals.map((g) => `- ${g.goal} (Priority: ${g.priority})`).join("\n")}`;
+        }
+      } catch {
+        // Non-critical, continue without user goals context
+      }
+
+      // Format existing goals for the prompt (include timeframe if present)
       const formattedGoals = existingGoals
         .map(
-          (g) =>
-            `- ${g.goal} (Priority: ${g.priority}, Progress: ${g.progress}%)`
+          (g: any) =>
+            `- ${g.goal} (Priority: ${g.priority}, Progress: ${g.progress}%, Timeframe: ${g.timeframe || "short"})`
         )
         .join("\n");
 
+      // Fetch companion state for desires, interests, and persona
+      let desiresContext = "";
+      let formattedInterests = "No current interests.";
+      let interestsPersonaContext = "";
+      try {
+        const companionState = await companionStateService.getOrCreateCompanionState(userId);
+        const desires = companionState.metadata?.userStatedDesires;
+        if (desires) {
+          desiresContext = `\nUSER'S STATED DESIRES/EXPECTATIONS:\n"${desires}"\nThese are non-negotiable — always maintain at least one long-term goal that directly serves these desires. Never remove or deprioritize goals aligned with stated desires.`;
+        }
+
+        // Current AI interests
+        const currentInterests = companionState.metadata?.aiInterests || [];
+        if (currentInterests.length > 0) {
+          formattedInterests = currentInterests.map((i: any) => `- ${i.topic} (Level: ${i.level})`).join("\n");
+        }
+
+        // Persona context (only if customized)
+        if (companionState.persona?.isCustomized) {
+          const p = companionState.persona;
+          interestsPersonaContext = `\n- Let your personality (${p.personalityTraits?.join(", ") || "friendly, curious"}) shape the angle of your interests.`;
+        }
+        if (desires) {
+          interestsPersonaContext += `\n- Your companion's expectations ("${desires}") should influence which interests you prioritize.`;
+        }
+      } catch {
+        // Non-critical
+      }
+
+      // Fetch user interests for context
+      let formattedUserInterests = "None known.";
+      try {
+        const userInterests = await userStateService.getInterests(userId);
+        if (userInterests.length > 0) {
+          formattedUserInterests = userInterests.map((i: any) => `- ${i.topic} (Level: ${i.level})`).join("\n");
+        }
+      } catch { /* non-critical */ }
+
+      // Build recent context for strategy generation (compensates for merged call)
+      const recentContextLines: string[] = [];
+      if (recentMessages.length > 0) {
+        const last3 = recentMessages.slice(-3).map(m => ({ ...m, content: m.content.substring(0, 150) }));
+        recentContextLines.push(`RECENT CONVERSATION:\n${formatMessagesWithTime(last3, userTimezone)}`);
+      }
+      if (activeActivity?.type === "roleplay" && activeActivity?.state?.data) {
+        const rpData = activeActivity.state.data;
+        recentContextLines.push(`ACTIVE ROLEPLAY: ${rpData.scenario || "unknown"}, scene: ${rpData.currentScene || "unfolding"}`);
+      } else if (activeActivity) {
+        recentContextLines.push(`ACTIVE ACTIVITY: ${activeActivity.name} (${activeActivity.type})`);
+      }
+      const recentContext = recentContextLines.length > 0 ? `\n\n${recentContextLines.join("\n\n")}` : "";
+
       // Build prompt for goal update
-      const prompt = `
+      const prompt = `${formatTimeContext(userTimezone)}
+
         Review your current goals and the latest psychological insight about your companion.
         Determine if your goals should be updated to better serve your companion's needs.
-        
+
         COMPANION SUMMARY:
         ${userSummary || "Limited information available."}
-        
+        ${desiresContext}
+
         PSYCHOLOGICAL INSIGHT:
         Analysis: ${insight.analysis}
         Subconscious motivations: ${insight.subconscious}
         Topics: ${insight.topics.join(", ")}
         Sentiment: ${insight.sentiment}
-        
+        ${recentContext}
+
         CURRENT AI GOALS:
         ${formattedGoals}
-        
-        Consider:
-        1. Should any goals be prioritized differently based on the new insight?
-        2. Should any goals be added to better address the companion's needs?
-        3. Should any goals be removed that are no longer relevant?
-        
-        IMPORTANT: Respond with ONLY a JSON object containing these fields:
-        {
-          "updatedGoals": [
-            {"goal": "goal text", "priority": 1-10, "progress": 0-100}
-          ],
-          "reasoning": "Brief explanation of your changes or why you kept goals the same"
-        }
-        
-        Omit any introduction, explanation, or markdown formatting. Your entire response must be a single valid JSON object.
+        ${userDefinedGoalsContext}
+
+        CURRENT AI INTERESTS:
+        ${formattedInterests}
+
+        USER'S INTERESTS:
+        ${formattedUserInterests}
+
+        ${GOAL_UPDATE_RULES}
+
+        ${INTEREST_RULES}${interestsPersonaContext}
+        - MAX 8 interests. Level 1-5 (1=noticing, 3=engaged, 5=core). Keep 2-3 core interests stable.
+
+        Also, based on the insight, goals, and what you know — set a brief intention (2-3 sentences) for how you want to approach this next interaction.
+
+        ${PROACTIVE_IMPULSE_RULES}
+
+        ${GOAL_UPDATE_JSON_FORMAT}
       `;
 
       this.logger.debug(`Full goal update prompt: ${prompt}`);
 
       const response = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 400, temperature: 0.4 },
-        "You are an AI assistant responsible for managing your own goals to better serve users.",
-        userId
+        { model: modelEnum.gemma3o4b, max_tokens: 600, temperature: 0.55 },
+        GOAL_UPDATE_SYSTEM_PROMPT,
+        userId,
+        {
+          family: "thinking",
+          feature: "thinking-goal-update",
+          userId,
+          sessionId,
+          sourceService: "CompanionThinkingService",
+          turnId: this.sessionTurnIds.get(sessionId),
+          async: true,
+        }
       );
 
       this.logger.debug(`Raw goal update response: ${response.text}`);
 
-      let parsedResponse;
-      try {
-        // Clean the response and parse JSON
-        const jsonContent = response.text.replace(/```json|```/g, "").trim();
-        parsedResponse = JSON.parse(jsonContent);
-      } catch (parseError) {
-        this.logger.error(
-          `Failed to parse goal update response: ${parseError}`
+      let parsedResponse: any = parseLooseJson(response.text);
+      if (!parsedResponse) {
+        this.logger.warn(
+          `Goal update response was not valid JSON even after repair; falling back to text extraction.`
         );
         this.logger.debug(`Raw goal update response: ${response.text}`);
 
@@ -1446,36 +1546,119 @@ class CompanionThinkingService {
             this.logger.warn(
               `Fallback goal extraction failed, keeping existing goals`
             );
-            return { updated: false, goals: existingGoals };
+            return { updated: false, goals: existingGoals, strategy: defaultStrategy };
           }
         } catch (fallbackError) {
           this.logger.error(
             `Fallback goal extraction failed: ${fallbackError}`
           );
-          return { updated: false, goals: existingGoals };
+          return { updated: false, goals: existingGoals, strategy: defaultStrategy };
         }
       }
 
-      // Update goals based on the parsed response
-      const updatedGoals = parsedResponse.updatedGoals.map((g: any) => ({
+      // Update goals based on the parsed response, preserving timeframe
+      let updatedGoals = parsedResponse.updatedGoals.map((g: any) => ({
         goal: g.goal,
         priority: g.priority,
         progress: g.progress,
+        timeframe: g.timeframe === "long" ? "long" : "short", // Default to short if missing
       }));
+
+      // Enforce hard caps: max 5 long-term, max 10 total
+      const longTermGoals = updatedGoals.filter((g: any) => g.timeframe === "long");
+      const shortTermGoals = updatedGoals.filter((g: any) => g.timeframe === "short");
+
+      // Cap long-term at 5 (keep highest priority)
+      const cappedLongTerm = longTermGoals
+        .sort((a: any, b: any) => b.priority - a.priority)
+        .slice(0, 5);
+
+      // Cap short-term to fill remaining slots (max 10 total)
+      const remainingSlots = Math.max(0, 10 - cappedLongTerm.length);
+      const cappedShortTerm = shortTermGoals
+        .sort((a: any, b: any) => b.priority - a.priority)
+        .slice(0, Math.min(5, remainingSlots));
+
+      updatedGoals = [...cappedLongTerm, ...cappedShortTerm];
+
+      if (updatedGoals.length !== longTermGoals.length + shortTermGoals.length) {
+        this.logger.info(
+          `Capped AI goals: ${longTermGoals.length} long→${cappedLongTerm.length}, ${shortTermGoals.length} short→${cappedShortTerm.length}`
+        );
+      }
 
       // Update AI goals
       const updated = updatedGoals.length > 0;
       if (updated) {
-        this.logger.info(`Successfully updated AI goals for user ${userId}`);
+        this.logger.info(`Successfully updated AI goals for user ${userId} (${cappedLongTerm.length} long-term, ${cappedShortTerm.length} short-term)`);
         await companionStateService.updateAIInternalGoals(userId, updatedGoals);
       } else {
         this.logger.info(`No changes to AI goals for user ${userId}`);
       }
 
-      return { updated, goals: updatedGoals };
+      // Process interests — only save if LLM returned changes (non-null array)
+      if (parsedResponse.updatedInterests && Array.isArray(parsedResponse.updatedInterests) && parsedResponse.updatedInterests.length > 0) {
+        const updatedInterests = parsedResponse.updatedInterests
+          .map((i: any) => ({
+            topic: i.topic,
+            level: Math.min(5, Math.max(1, i.level || 3)),
+          }))
+          .slice(0, 8); // Hard cap at 8
+
+        await companionStateService.updateAIInterests(userId, updatedInterests);
+        this.logger.info(`Updated AI interests for user ${userId}: ${updatedInterests.length} interests`);
+      } else {
+        this.logger.debug(`No interest changes for user ${userId}`);
+      }
+
+      // Process proactive impulses
+      if (parsedResponse.proactiveImpulses && Array.isArray(parsedResponse.proactiveImpulses)) {
+        const impulses = parsedResponse.proactiveImpulses
+          .filter((i: any) => i.content && i.type)
+          .slice(0, 3)
+          .map((i: any) => ({
+            type: i.type,
+            content: i.content,
+            urgency: Math.min(5, Math.max(1, i.urgency || 3)),
+            reason: i.reason || "",
+            createdAt: new Date(),
+          }));
+
+        if (impulses.length > 0) {
+          const state = await companionStateService.getOrCreateCompanionState(userId);
+          const existing = (state.metadata?.proactiveImpulses || [])
+            .filter((imp: any) => Date.now() - new Date(imp.createdAt).getTime() < 48 * 60 * 60 * 1000); // Keep <48h
+          const merged = [...existing, ...impulses].slice(0, 5); // Max 5 total
+          await companionStateService.updateMetadata(userId, {
+            proactiveImpulses: merged,
+          });
+          this.logger.debug(`Stored ${impulses.length} proactive impulses for user ${userId}`);
+
+          // Proactivity seam: notify subscribers (e.g. companion bridge) that the
+          // companion wants to speak unprompted. Additive — no-op without listeners.
+          try {
+            this.emit("proactiveImpulse", { userId, impulses });
+          } catch (emitErr) {
+            this.logger.debug(`proactiveImpulse emit failed: ${emitErr}`);
+          }
+        }
+      }
+
+      // Extract strategy from the merged response
+      let strategy = parsedResponse.strategy || defaultStrategy;
+      // Clean strategy prefixes
+      strategy = strategy.replace(
+        /^(Strategy|Approach|I should|I will|I'll|I'm going to):\s*/i,
+        ""
+      );
+      if (!strategy || strategy.length < 10) {
+        strategy = defaultStrategy;
+      }
+
+      return { updated, goals: updatedGoals, strategy };
     } catch (error) {
       this.logger.error(`Error updating AI goals: ${error}`);
-      return { updated: false, goals: existingGoals };
+      return { updated: false, goals: existingGoals, strategy: defaultStrategy };
     }
   }
 
@@ -1550,27 +1733,37 @@ class CompanionThinkingService {
    */
   private async _generateInteractionStrategy(
     userId: string,
+    sessionId: string,
     insight: PsychologicalInsight,
-    goals: Array<{ goal: string; priority: number; progress: number }>
+    goals: Array<{ goal: string; priority: number; progress: number }>,
+    activeActivity?: any
   ): Promise<string> {
     // Sort goals by priority (highest first)
     const sortedGoals = [...goals].sort((a, b) => b.priority - a.priority);
     const topGoals = sortedGoals.slice(0, 3); // Focus on top 3 goals
+    const userTimezone = await userStateService.getUserTimezone(userId);
 
-    // Get relevant memories for context
+    // Get relevant memories for context (activity-aware when in RP)
+    const isInActivity = activeActivity?.type === "roleplay";
     const recentMemories = await memoryService.getRelevantMemories(
       userId,
       `${insight.analysis} ${insight.topics.join(" ")}`, // Use insights as query
       3, // Fewer memories for strategy generation
-      { filterByActivity: false, includeDeleted: false }
+      {
+        filterByActivity: isInActivity,
+        activeActivityId: isInActivity ? activeActivity?._id?.toString() : undefined,
+        includeDeleted: false,
+      }
     );
 
     const memoriesContext =
       recentMemories.length > 0
         ? `RECENT MEMORIES:\n${recentMemories
             .map(
-              (m, i) =>
-                `- ${m.memory?.text || ""} (Relevance: ${m.score ? Math.round(m.score * 100) : "N/A"}%)`
+              (m) => {
+                const age = m.memory?.createdAt ? `, ${new Date(m.memory.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: userTimezone })}` : "";
+                return `- ${m.memory?.text || ""} (${m.score ? Math.round(m.score * 100) : "N/A"}%${age})`;
+              }
             )
             .join("\n")}`
         : "";
@@ -1593,26 +1786,38 @@ class CompanionThinkingService {
         ? `- Recent thoughts: ${recentThoughts.map((t) => t.content).join("; ")}`
         : "");
 
-    const prompt = `
-      Based on your psychological insights about your companion, your current goals, and relevant memories,
-      develop a brief interaction strategy. How should you approach this conversation
-      to best serve your companion while making progress on your goals?
-      
+    // Build scene context for RP strategy
+    let rpStrategyContext = "";
+    if (activeActivity?.type === "roleplay" && activeActivity?.state?.data) {
+      const rpData = activeActivity.state.data;
+      rpStrategyContext = `
+      CREATIVE CONTEXT:
+      You and your companion are in a roleplay together (${rpData.scenario || "unknown scenario"}). You play ${rpData.aiCharacter || "a character"}.
+      Given what you've noticed about them, how can you deepen this creative experience together?
+      Think about the emotional undercurrent they seem drawn to, and how your character's actions
+      can create space for whatever they seem to need from this story right now.
+      `;
+    }
+
+    const prompt = `${formatTimeContext(userTimezone)}
+
+      ${STRATEGY_INSTRUCTIONS}
+
       PSYCHOLOGICAL INSIGHT:
       Analysis: ${insight.analysis}
       Subconscious motivations: ${insight.subconscious}
       Topics: ${insight.topics.join(", ")}
       Sentiment: ${insight.sentiment}
-      
+
       TOP GOALS:
       ${topGoals.map((g) => `- ${g.goal} (Priority: ${g.priority})`).join("\n")}
 
       ${memoriesContext}
-      
+
       ${stateContext}
-      
+      ${rpStrategyContext}
       Provide a concise strategy (2-3 sentences) that guides your approach to this interaction.
-      
+
       IMPORTANT: Respond with ONLY plain text, no formatting or introduction.
     `;
 
@@ -1621,9 +1826,18 @@ class CompanionThinkingService {
 
       const response = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 150, temperature: 0.4 },
-        "You are developing a strategy for an AI assistant's response approach.",
-        userId
+        { model: modelEnum.gemma3o4b, max_tokens: 150, temperature: 0.6 },
+        STRATEGY_SYSTEM_PROMPT,
+        userId,
+        {
+          family: "thinking",
+          feature: "thinking-strategy",
+          userId,
+          sessionId,
+          sourceService: "CompanionThinkingService",
+          turnId: this.sessionTurnIds.get(sessionId),
+          async: true,
+        }
       );
 
       this.logger.debug(`Raw strategy generation response: ${response.text}`);
@@ -1660,7 +1874,8 @@ class CompanionThinkingService {
     sessionId: string,
     userInput: string,
     messageId: string | undefined,
-    recentMessages: Array<{ role: string; content: string }> = []
+    recentMessages: Array<{ role: string; content: string }> = [],
+    activeActivity?: any
   ): Promise<boolean> {
     if (!this.enabled) return false;
 
@@ -1676,7 +1891,9 @@ class CompanionThinkingService {
       const insight = await this.analyzeUserPsychology(
         userId,
         userInput,
-        recentMessages
+        recentMessages,
+        activeActivity,
+        sessionId
       );
 
       if (!insight) {
@@ -1694,28 +1911,29 @@ class CompanionThinkingService {
       const currentGoals =
         await companionStateService.getAIInternalGoals(userId);
 
-      // Update goals based on insights
-      const { goals: updatedGoals } = await this.updateAIGoals(
+      // Update goals and generate strategy in a single call
+      const { goals: updatedGoals, strategy } = await this.updateAIGoals(
         userId,
         insight,
-        currentGoals
-      );
-
-      // Generate interaction strategy based on insights and goals
-      const strategy = await this._generateInteractionStrategy(
-        userId,
-        insight,
-        updatedGoals
+        currentGoals,
+        recentMessages,
+        activeActivity,
+        sessionId
       );
 
       this.logger.debug(`Generated strategy length: ${strategy.length}`);
 
-      // Fetch relevant memories (similar to context service)
+      // Fetch relevant memories (activity-aware when in RP)
+      const isInRp = activeActivity?.type === "roleplay";
       const recentMemories = await memoryService.getRelevantMemories(
         userId,
         `${insight.analysis} ${insight.topics.join(" ")} ${userInput}`, // Combined query
         5, // Number of relevant memories
-        { filterByActivity: false, includeDeleted: false }
+        {
+          filterByActivity: isInRp,
+          activeActivityId: isInRp ? activeActivity?._id?.toString() : undefined,
+          includeDeleted: false,
+        }
       );
       this.logger.debug(`Fetched ${recentMemories.length} relevant memories`);
 
@@ -1763,8 +1981,6 @@ class CompanionThinkingService {
       );
 
       // Combine all thinking into a meta-thinking object
-      const myThoughts = `As their companion, I notice: ${insight.analysis} Their underlying motivations might include: ${insight.subconscious}`;
-
       const metaThinking = {
         psychologicalInsight: {
           analysis: insight.analysis,
@@ -1777,7 +1993,6 @@ class CompanionThinkingService {
           priority: g.priority,
         })),
         strategy: strategy,
-        myThoughts: myThoughts,
         recentMemories: recentMemories.map((item) => ({
           content: item.memory?.text || "",
           relevance: item.score ? Math.round(item.score * 100) : 0,
@@ -1786,7 +2001,7 @@ class CompanionThinkingService {
       };
 
       this.logger.debug(
-        `Meta thinking object created with myThoughts length: ${myThoughts.length} and ${recentMemories.length} memories`
+        `Meta thinking object created with ${recentMemories.length} memories`
       );
 
       // Inject meta-thinking as context for response generation
@@ -1804,7 +2019,6 @@ class CompanionThinkingService {
             insight.subconscious.includes("unclear"),
           analysisLength: insight.analysis.length,
           subconscious_length: insight.subconscious.length,
-          myThoughtsLength: myThoughts.length,
           memoriesIncluded: recentMemories.length,
           companionStateIncluded: true,
         }
@@ -1926,141 +2140,154 @@ class CompanionThinkingService {
       timeSinceLastAnalysis: Date.now() - cacheEntry.lastAnalysisTime.getTime(),
     };
   }
-
   /**
-   * Clear the cache for all sessions or a specific session
+   * Conditionally generate a companion reflection artifact after deep conversations.
+   * Non-blocking — called fire-and-forget after each thinking cycle.
    */
-  clearCache(sessionId?: string): void {
-    if (sessionId) {
-      this.cache.delete(sessionId);
-      this.logger.info(`Cleared thinking cache for session ${sessionId}`);
-    } else {
-      this.cache.clear();
-      this.logger.info("Cleared all thinking caches");
+  private async _maybeGenerateReflection(
+    userId: string,
+    sessionId: string,
+    insight: any,
+    recentMessages: any[]
+  ): Promise<void> {
+    // Only generate for substantial, emotionally significant conversations
+    if (recentMessages.length < 10) return;
+    if (!insight?.sentiment || insight.sentiment === "neutral") return;
+
+    try {
+      const { default: Artifact } = await import("../models/artifact.model");
+      // Check minimum 4-hour gap since last auto-generated artifact
+      const lastAuto = await Artifact.findOne({
+        userId,
+        source: "companion_auto",
+        isDeleted: false,
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+
+      if (lastAuto) {
+        const hoursSinceLast =
+          (Date.now() - new Date(lastAuto.createdAt).getTime()) / (1000 * 60 * 60);
+        if (hoursSinceLast < 4) return;
+      }
+
+      const { artifactService } = await import("./artifact.service");
+      await artifactService.generateReflection(
+        userId,
+        sessionId,
+        insight,
+        recentMessages
+      );
+      this.logger.info(`Generated companion reflection artifact for user ${userId}`);
+    } catch (error) {
+      this.logger.debug(`Reflection artifact generation failed: ${error}`);
     }
   }
 
   /**
-   * Private helper: Get recent messages for a session
-   * This would typically come from the chat history service
+   * Generate a genuine companion thought from the current psychological insight.
+   * Non-blocking — called fire-and-forget after each thinking cycle.
    */
-  private async _getRecentMessages(
-    sessionId: string
-  ): Promise<ChatMessageModel[]> {
-    // This would typically fetch from chat history
-    // For now, return an empty array as placeholder
-    return [];
+  private async _generateCompanionThought(
+    userId: string,
+    insight: any
+  ): Promise<void> {
+    if (!insight?.analysis) return;
+
+    const userTimezone = await userStateService.getUserTimezone(userId);
+    const { text: thought } = await aiService.generateAuxiliaryResponse(
+      `${formatTimeContext(userTimezone)}\n${COMPANION_THOUGHT_GENERATION_PROMPT}\n\nContext: ${insight.analysis}`,
+      { temperature: 0.9, max_tokens: 60 },
+      COMPANION_THOUGHT_GENERATION_SYSTEM_PROMPT,
+      userId,
+      {
+        family: "thinking",
+        feature: "thinking-companion-thought",
+        userId,
+        sourceService: "CompanionThinkingService",
+      }
+    );
+
+    if (thought && thought.trim().length > 10) {
+      const priority =
+        insight.sentiment === "negative"
+          ? 7
+          : insight.sentiment === "positive"
+            ? 5
+            : 4;
+
+      await companionStateService.addThought(userId, thought.trim(), "reflection", priority);
+    }
   }
 
   /**
-   * Private helper: Analyze content using AI
+   * LLM-based inference of communication preferences from conversation patterns.
+   * Detects directness, challengeLevel, attachmentOrientation, coreNeed.
    */
-  private async _analyzeContent(
+  private async _inferCommunicationPreferences(
     userId: string,
-    userInput: string,
-    recentMessages: ChatMessageModel[],
-    messageId?: string
-  ): Promise<string[]> {
+    recentMessages: Array<{ role: string; content: string }>
+  ): Promise<void> {
+    this.logger.debug(`Running preference inference for user ${userId}`);
+
+    // Format last 20 turns for analysis
+    const messagesToAnalyze = recentMessages.slice(-40); // 20 turns = 40 messages
+    const conversationText = messagesToAnalyze
+      .map((m) => `${m.role === "user" ? "User" : "Companion"}: ${m.content}`)
+      .join("\n");
+
+    const prompt = `Here is a recent conversation to analyze:\n\n${conversationText}\n\n${PREFERENCE_INFERENCE_RULES}`;
+
     try {
-      // Use AI service to analyze the content
-      const recentMessagesText = recentMessages
-        .map((msg) => `${msg.role}: ${msg.content}`)
-        .join("\n");
-
-      const analysisPrompt = `
-        Based on the recent conversation and this new user message, what might the AI be thinking?
-        Generate 3-5 brief thoughts that represent the AI's internal thought process.
-        Each thought should be a separate line and represent one coherent idea.
-        
-        Recent conversation:
-        ${recentMessagesText}
-        
-        New user message:
-        ${userInput}
-        
-        AI's internal thoughts:
-      `;
-
-      // Use generateAuxiliaryResponse instead of getCompletion
-      const response = await aiService.generateAuxiliaryResponse(
-        analysisPrompt,
+      const { text } = await aiService.generateAuxiliaryResponse(
+        prompt,
+        { temperature: 0.3, max_tokens: 300 },
+        PREFERENCE_INFERENCE_SYSTEM_PROMPT,
+        undefined,
         {
-          temperature: 0.7,
-          max_tokens: 150,
-          model: modelEnum.gemma3o4b, // Use a small, efficient model for thoughts
-        },
-        "You are an AI analyzing conversations to extract internal thought processes. Provide brief, insightful thoughts.",
-        userId
+          family: "auxiliary",
+          feature: "preference-inference",
+          sourceService: "CompanionThinkingService",
+        }
       );
 
-      // Parse the completion into separate thoughts
-      const thoughts = response.text
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(
-          (line) =>
-            line.length > 0 && !line.startsWith("AI's internal thoughts:")
-        );
+      if (!text) return;
 
-      return thoughts;
-    } catch (error) {
-      this.logger.error(`Error analyzing content: ${error}`);
-      return [];
+      // Parse JSON response
+      const cleaned = text.trim().replace(/```json\n?/g, "").replace(/```/g, "");
+      const parsed = JSON.parse(cleaned);
+
+      const overallConfidence = parsed.confidence || 0.3;
+      const updates: Record<string, any> = {};
+      const confidence: Record<string, number> = {};
+
+      if (parsed.directness != null && typeof parsed.directness === "number") {
+        updates.directness = Math.max(0, Math.min(1, parsed.directness));
+        confidence.directness = overallConfidence;
+      }
+      if (parsed.challengeLevel != null && typeof parsed.challengeLevel === "number") {
+        updates.challengeLevel = Math.max(0, Math.min(1, parsed.challengeLevel));
+        confidence.challengeLevel = overallConfidence;
+      }
+      if (parsed.attachmentOrientation && ["seeking", "secure", "independent", "contextual"].includes(parsed.attachmentOrientation)) {
+        updates.attachmentOrientation = parsed.attachmentOrientation;
+        confidence.attachmentOrientation = overallConfidence;
+      }
+      if (parsed.coreNeed && ["autonomy", "competence", "relatedness", "balanced"].includes(parsed.coreNeed)) {
+        updates.coreNeed = parsed.coreNeed;
+        confidence.coreNeed = overallConfidence;
+      }
+
+      if (Object.keys(confidence).length > 0) {
+        await userStateService.updateInferredProfile(userId, {
+          ...updates,
+          confidence,
+        });
+        this.logger.info(`Preference inference updated ${Object.keys(confidence).length} dimensions for user ${userId}`);
+      }
+    } catch (error: any) {
+      this.logger.warn(`Preference inference parse failed: ${error.message}`);
     }
-  }
-
-  /**
-   * Private helper: Record thoughts in the database
-   */
-  private _recordThoughts(
-    sessionId: string,
-    userId: string,
-    userInput: string,
-    thoughts: string[],
-    messageId?: string
-  ): void {
-    try {
-      // In a real implementation, this would save to a database
-      // For now, just log the thoughts
-      this.logger.info(
-        `Recording ${thoughts.length} thoughts for session ${sessionId}`
-      );
-      thoughts.forEach((thought) => {
-        this.logger.debug(`Thought: ${thought}`);
-      });
-    } catch (error) {
-      this.logger.error(`Error recording thoughts: ${error}`);
-    }
-  }
-
-  /**
-   * Private helper: Cache analysis result
-   */
-  private _cacheAnalysisResult(
-    sessionId: string,
-    userInput: string,
-    messageId?: string,
-    thoughts: string[] = []
-  ): void {
-    // Get existing cache or create new one
-    const sessionCache = this.cache.get(sessionId) || [];
-
-    // Add new entry
-    sessionCache.push({
-      timestamp: Date.now(),
-      thoughts,
-      userInput,
-      userId: sessionId.split("-")[0], // Crude extraction of userId from sessionId
-      messageId,
-    });
-
-    // Limit cache size (keep last 100 entries)
-    if (sessionCache.length > 100) {
-      sessionCache.shift();
-    }
-
-    // Update cache
-    this.cache.set(sessionId, sessionCache);
   }
 }
 

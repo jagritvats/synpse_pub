@@ -1,4 +1,4 @@
-import { IIntegration } from "@/../server/src/models/user-state.model";
+import { IIntegration } from "@/types/shared";
 import { apiClient } from "./api-client";
 
 // Base API URL
@@ -173,6 +173,94 @@ export async function updateNotionSettings(
     });
   } catch (error: any) {
     throw new Error(error.message || "Failed to update Notion settings");
+  }
+}
+
+// Telegram specific APIs
+export interface TelegramTestResponse {
+  success: boolean;
+  message: string;
+  botUsername?: string;
+  botName?: string;
+}
+
+export interface TelegramSettings {
+  success: boolean;
+  configured: boolean;
+  enabled?: boolean;
+  botUsername?: string;
+  isRunning?: boolean;
+  hasChatId?: boolean;
+  hasToken?: boolean;
+}
+
+// Test Telegram bot token
+export async function testTelegramConnection(credentials: {
+  token: string;
+}): Promise<TelegramTestResponse> {
+  try {
+    return await apiClient<TelegramTestResponse>(
+      "/telegram/integration/test",
+      {
+        method: "POST",
+        targetBackend: "express",
+        body: credentials,
+      }
+    );
+  } catch (error: any) {
+    return {
+      success: false,
+      message: error.message || "Failed to validate bot token",
+    };
+  }
+}
+
+// Get Telegram integration settings
+export async function getTelegramSettings(): Promise<TelegramSettings> {
+  try {
+    return await apiClient<TelegramSettings>(
+      "/telegram/integration/settings",
+      {
+        targetBackend: "express",
+      }
+    );
+  } catch (error: any) {
+    throw new Error(error.message || "Failed to fetch Telegram settings");
+  }
+}
+
+// Update Telegram integration settings
+export async function updateTelegramSettings(settings: {
+  token: string;
+  enabled?: boolean;
+}): Promise<{
+  success: boolean;
+  message: string;
+  botUsername?: string;
+}> {
+  try {
+    return await apiClient("/telegram/integration/settings", {
+      method: "PUT",
+      targetBackend: "express",
+      body: settings,
+    });
+  } catch (error: any) {
+    throw new Error(error.message || "Failed to update Telegram settings");
+  }
+}
+
+// Delete Telegram integration
+export async function deleteTelegramIntegration(): Promise<{
+  success: boolean;
+  message: string;
+}> {
+  try {
+    return await apiClient("/telegram/integration/settings", {
+      method: "DELETE",
+      targetBackend: "express",
+    });
+  } catch (error: any) {
+    throw new Error(error.message || "Failed to delete Telegram integration");
   }
 }
 

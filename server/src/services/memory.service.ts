@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
-import { vectorDbService } from "./vector-db.service";
+
 import { Memory, IMemory } from "../models/memory.model";
 // Import the enums but rename them to avoid conflicts
 import {
@@ -12,6 +12,19 @@ import { databaseService } from "../config/mongodb";
 import { aiService } from "./ai.service";
 import { modelEnum } from "../constants/models";
 import { summaryService } from "./summary.service";
+import { embeddingService } from "./embedding.service";
+import { mongoVectorDbService } from "./mongo-vector-db.service";
+import { userStateService } from "./user-state.service";
+import {
+  MemoryV2,
+  IEmotionalTag,
+  v1ToV2,
+  mapCategoryToCognitive,
+  mapTypeToTier,
+  AssociationRelationType,
+} from "../models/memory-v2.model";
+import { MemoryAssociation } from "../models/memory-association.model";
+import { jaccardSimilarity } from "../utils/text-similarity";
 
 /**
  * Plain interface for memory data (without Mongoose Document fields)
@@ -60,6 +73,7 @@ export enum MemoryCategory {
   FACT = ModelMemoryCategory.FACT,
   PREFERENCE = ModelMemoryCategory.PREFERENCE,
   BEHAVIOR = ModelMemoryCategory.BEHAVIOR,
+  GOAL = ModelMemoryCategory.GOAL,
   RELATIONSHIP = "relationship",
   INTEREST = ModelMemoryCategory.INTEREST,
   CUSTOM = ModelMemoryCategory.CUSTOM,
@@ -79,9 +93,7 @@ export class MemoryService {
   // In-memory fallback storage for memories
   private inMemoryMemories: Map<string, PlainMemoryData[]> = new Map();
 
-  private memoryDecayRate = 0.1; // 10% decay per day
-  private maxMemoriesPerUser = 1000;
-  private memoryPruningInterval = 24 * 60 * 60 * 1000; // 24 hours
+  private memoryDecayRate = 0.1; // 10% decay per day (legacy, V2 uses consolidation service)
 
   // Configuration for activity memory filtering
   private enableActivityMemoryFiltering: boolean = true; // Default to true
@@ -98,36 +110,8 @@ export class MemoryService {
         "Memory service detected MongoDB disconnection - will use in-memory fallback"
       );
     });
-
-    // Comment out pruning for now
-    // this.startMemoryPruning();
+    // Note: memory pruning/cap removed — consolidation service now manages lifecycle
   }
-
-  /* // Commenting out prune logic as it depends on non-existent methods
-  private startMemoryPruning() {
-    setInterval(async () => {
-      try {
-        await this.pruneMemories();
-      } catch (error) {
-        console.error("Error pruning memories:", error);
-      }
-    }, this.memoryPruningInterval);
-  }
-
-  private async pruneMemories() {
-    // Needs implementation of getAllUsers and deleteMemories (plural)
-    // const users = await this.getAllUsers();
-    // for (const user of users) {
-    //   const memories = await this.getMemories(user.id);
-    //   if (memories.length > this.maxMemoriesPerUser) {
-    //     const sortedMemories = memories.sort((a, b) => ...);
-    //     const memoriesToDelete = sortedMemories.slice(this.maxMemoriesPerUser);
-    //     await this.deleteMemories(memoriesToDelete.map((m) => m.id));
-    //   }
-    // }
-    console.warn("Memory pruning is currently disabled.");
-  }
-  */
 
   private async decayMemoryImportance(memory: IMemory) {
     const daysSinceCreation = Math.floor(
@@ -167,7 +151,8 @@ export class MemoryService {
     source: string = "user",
     metadata: Record<string, any> = {},
     importance: number = 5,
-    category: MemoryCategory = MemoryCategory.FACT
+    category: MemoryCategory = MemoryCategory.FACT,
+    emotionalTags?: IEmotionalTag[]
   ): Promise<IMemory> {
     try {
       // Check MongoDB connection first
@@ -211,13 +196,21 @@ export class MemoryService {
       const modelCategory = this.mapToModelCategory(category);
       const modelType = this.mapToModelType(type);
 
+      // Store emotional tags in V1 metadata for compatibility
+      const enrichedMetadata = {
+        ...metadata,
+        ...(emotionalTags && emotionalTags.length > 0
+          ? { emotionalTags }
+          : {}),
+      };
+
       // Create the memory document
       const memoryDoc = new Memory({
         userId,
         text,
         type: modelType,
         source,
-        metadata,
+        metadata: enrichedMetadata,
         importance,
         category: modelCategory,
         expiresAt,
@@ -227,21 +220,26 @@ export class MemoryService {
 
       const savedMemory = await memoryDoc.save();
 
-      // Add to vector database for semantic search
+      // Add to vector database for semantic search (with real embeddings)
       try {
+        const embedding = await embeddingService.embedText(text);
         const vectorDoc = new VectorDocument({
           userId,
           text,
-          // In production, you would generate a real embedding here using an embedding model
-          embedding: Array.from({ length: 384 }, () => Math.random() * 2 - 1),
+          embedding: embedding || [],
           metadata: {
             memoryId: savedMemory._id,
             type: modelType,
             category: modelCategory,
             importance,
+            ...(embedding ? {} : { embeddingFailed: true }),
           },
           type: "memory",
           sourceId: savedMemory._id,
+          ...(embedding && {
+            embeddingDimension: embedding.length,
+            embeddingProvider: embeddingService.getProviderName(),
+          }),
         });
 
         await vectorDoc.save();
@@ -250,6 +248,23 @@ export class MemoryService {
       }
 
       console.log(`Added memory for user ${userId}: ${savedMemory._id}`);
+
+      // Async: build memory graph by finding and cross-linking related memories
+      const memoryIdStr = (savedMemory._id as any).toString();
+      this._linkRelatedMemories(
+        userId,
+        memoryIdStr,
+        text,
+        category
+      ).catch((err) =>
+        console.warn(`[MemoryService] Failed to link related memories: ${err}`)
+      );
+
+      // Async: dual-write to V2 collection (fire-and-forget)
+      this._dualWriteV2(savedMemory, emotionalTags).catch((err) =>
+        console.warn(`[MemoryService] V2 dual-write failed: ${err}`)
+      );
+
       return savedMemory.toObject() as IMemory;
     } catch (error) {
       console.error("Error adding memory:", error);
@@ -311,9 +326,10 @@ export class MemoryService {
       query.type = this.mapToModelType(type);
     }
 
-    // Get memories, sorted by importance and date
+    // Get memories, sorted by importance and date (capped at 100)
     const memories = await Memory.find(query)
       .sort({ importance: -1, createdAt: -1 })
+      .limit(100)
       .lean()
       .exec();
     return memories as IMemory[];
@@ -358,11 +374,12 @@ export class MemoryService {
 
         if (vectorDoc) {
           vectorDoc.text = updates.text;
-          // In production, you would regenerate the embedding here
-          vectorDoc.embedding = Array.from(
-            { length: 384 },
-            () => Math.random() * 2 - 1
-          );
+          const embedding = await embeddingService.embedText(updates.text);
+          if (embedding) {
+            vectorDoc.embedding = embedding;
+            vectorDoc.embeddingDimension = embedding.length;
+            vectorDoc.embeddingProvider = embeddingService.getProviderName();
+          }
           await vectorDoc.save();
         }
       } catch (error) {
@@ -484,7 +501,10 @@ export class MemoryService {
   }
 
   /**
-   * Get relevant memories based on a query
+   * Get relevant memories based on a query.
+   * @deprecated Use `memoryRetrievalService.retrieve()` for multi-signal retrieval
+   * with spreading activation, mood congruence, and cognitive-type formatting.
+   * This method is kept for backward compatibility with callers that expect V1 Memory results.
    */
   async getRelevantMemories(
     userId: string,
@@ -509,6 +529,9 @@ export class MemoryService {
       if (!this.enableActivityMemoryFiltering) {
         filterByActivity = false;
       }
+
+      // Fetch user interests for relevance boosting
+      const userInterests: any[] = await userStateService.getInterests(userId).catch((): any[] => []);
 
       // Get all user memories or filter by activity
       let memories: IMemory[] = [];
@@ -576,27 +599,61 @@ export class MemoryService {
         return [];
       }
 
+      // Try to get embedding-based similarity scores
+      const embeddingScoreMap = new Map<string, number>();
+      try {
+        const vectorResults = await mongoVectorDbService.searchSimilar(
+          userId,
+          query,
+          "memory",
+          limit * 3 // Fetch more candidates for merging
+        );
+        for (const vr of vectorResults) {
+          if (vr.document.sourceId) {
+            embeddingScoreMap.set(vr.document.sourceId.toString(), vr.score);
+          }
+        }
+      } catch (error) {
+        console.debug("[MemoryService] Embedding search failed, using keyword-only:", error);
+      }
+
+      const hasEmbeddingResults = embeddingScoreMap.size > 0;
+
       // Perform basic keyword matching
       const keywords = query.toLowerCase().split(/\s+/);
 
-      // Calculate relevance scores based on keyword matches
+      // Calculate relevance scores: hybrid (embedding + keyword + importance) when available
       const results = memories.map((memory: IMemory) => {
         const text = memory.text.toLowerCase();
-        let score = 0;
+        const memoryId = (memory as any)._id?.toString();
 
-        // Check for keyword matches
+        // Keyword score (capped at 1.0)
+        let keywordScore = 0;
         keywords.forEach((keyword) => {
           if (keyword.length > 3 && text.includes(keyword)) {
-            score += 0.2;
+            keywordScore += 0.2;
           }
         });
+        keywordScore = Math.min(keywordScore, 1);
 
-        // Add importance-based score
-        score += (memory.importance || 5) / 20;
+        // Importance score (normalized to 0-1)
+        const importanceScore = (memory.importance || 5) / 10;
+
+        // Embedding score (0-1 from vector search)
+        const embeddingScore = memoryId ? (embeddingScoreMap.get(memoryId) || 0) : 0;
+
+        // Hybrid scoring
+        let score: number;
+        if (hasEmbeddingResults) {
+          score = 0.5 * embeddingScore + 0.3 * keywordScore + 0.2 * importanceScore;
+        } else {
+          // Fallback to keyword + importance (original behavior)
+          score = keywordScore + importanceScore / 2;
+        }
 
         // Boost activity-summary-service memories
         if (memory.source === "activity-summary-service") {
-          score += 0.2; // Always boost summaries
+          score += 0.2;
         }
 
         // Add activity context boost if applicable
@@ -611,22 +668,131 @@ export class MemoryService {
           memory.metadata?.activityId &&
           memory.metadata.activityId !== activeActivityId
         ) {
-          // Reduce score for memories from other activities
           score *= 0.5;
+        }
+
+        // Boost memories matching user interests
+        if (userInterests.length > 0) {
+          const textLower = memory.text.toLowerCase();
+          for (const interest of userInterests) {
+            if (textLower.includes(interest.topic.toLowerCase())) {
+              score += 0.1 * (interest.level / 5);
+              break; // One boost per memory
+            }
+          }
         }
 
         return { memory, score };
       });
 
       // Filter out low-scoring results and sort by score
-      return results
-        .filter((result) => result.score > 0.2)
+      let finalResults = results
+        .filter((result) => result.score > 0.15)
         .sort((a, b) => b.score - a.score)
         .slice(0, limit);
+
+      // Traverse memory graph: for top results, pull in related memories
+      try {
+        const existingIds = new Set(
+          finalResults.map((r) => (r.memory as any)._id?.toString())
+        );
+        const relatedIds: string[] = [];
+
+        // Collect related IDs from top 3 results
+        for (const result of finalResults.slice(0, 3)) {
+          const related = result.memory.relatedMemories || [];
+          for (const rid of related) {
+            const ridStr = rid.toString();
+            if (!existingIds.has(ridStr) && !relatedIds.includes(ridStr)) {
+              relatedIds.push(ridStr);
+            }
+          }
+        }
+
+        if (relatedIds.length > 0) {
+          const relatedMemories = await Memory.find({
+            _id: { $in: relatedIds },
+            isDeleted: { $ne: true },
+          })
+            .lean()
+            .exec();
+
+          // Score related memories based on their parent's score
+          const parentScoreMap = new Map<string, number>();
+          for (const result of finalResults.slice(0, 3)) {
+            for (const rid of result.memory.relatedMemories || []) {
+              const ridStr = rid.toString();
+              const existing = parentScoreMap.get(ridStr) || 0;
+              parentScoreMap.set(
+                ridStr,
+                Math.max(existing, result.score * 0.6)
+              );
+            }
+          }
+
+          for (const mem of relatedMemories) {
+            const memId = (mem as any)._id?.toString();
+            const score = parentScoreMap.get(memId) || 0.15;
+            finalResults.push({ memory: mem as IMemory, score });
+          }
+
+          // Re-sort and re-slice
+          finalResults = finalResults
+            .sort((a, b) => b.score - a.score)
+            .slice(0, limit);
+        }
+      } catch (graphError) {
+        console.debug(
+          "[MemoryService] Memory graph traversal failed, using base results:",
+          graphError
+        );
+      }
+
+      // Deduplicate near-exact memories (threshold 0.7 — conservative, only catches near-identical text)
+      finalResults = this._deduplicateMemories(finalResults);
+
+      // Async: record access for returned memories (non-blocking)
+      if (finalResults.length > 0) {
+        Promise.all(
+          finalResults.map((r) => {
+            const id = (r.memory as any)._id?.toString();
+            return id ? this.recordMemoryAccess(id) : Promise.resolve(null);
+          })
+        ).catch((err) =>
+          console.warn(`[MemoryService] Failed to record memory access: ${err}`)
+        );
+      }
+
+      return finalResults;
     } catch (error) {
       console.error("Error getting relevant memories:", error);
       return [];
     }
+  }
+
+  /**
+   * Remove near-duplicate memories from results, keeping the higher-scored one.
+   * Uses a conservative threshold (0.7) to only catch near-identical text.
+   */
+  private _deduplicateMemories(results: MemorySearchResult[]): MemorySearchResult[] {
+    const kept: MemorySearchResult[] = [];
+    const keptTexts: string[] = [];
+
+    for (const result of results) {
+      const text = result.memory?.text || "";
+      if (!text.trim()) continue;
+
+      const isDuplicate = keptTexts.some(
+        (existing) => jaccardSimilarity(text, existing) >= 0.7
+      );
+
+      if (!isDuplicate) {
+        kept.push(result);
+        keptTexts.push(text);
+      }
+    }
+
+    return kept;
   }
 
   /**
@@ -670,6 +836,155 @@ export class MemoryService {
       .lean()
       .exec();
     return memory as IMemory | null;
+  }
+
+  /**
+   * Async: find similar memories and cross-link them via MemoryAssociation
+   * collection (typed, weighted, bidirectional) AND legacy relatedMemories[].
+   * Called after addMemory to build a memory graph.
+   */
+  private async _linkRelatedMemories(
+    userId: string,
+    newMemoryId: string,
+    text: string,
+    category?: MemoryCategory
+  ): Promise<void> {
+    try {
+      const similarResults = await mongoVectorDbService.searchSimilar(
+        userId,
+        text,
+        "memory",
+        6 // Get a few extra candidates (first result may be self)
+      );
+
+      // Filter out self and low-similarity results
+      const related = similarResults
+        .filter(
+          (r) =>
+            r.document.sourceId?.toString() !== newMemoryId &&
+            r.score > 0.6
+        )
+        .slice(0, 5);
+
+      if (related.length === 0) return;
+
+      const relatedIds = related.map((r) => r.document.sourceId!.toString());
+
+      // --- V1 legacy: update relatedMemories[] on Memory documents ---
+      await Memory.findByIdAndUpdate(newMemoryId, {
+        $set: { relatedMemories: relatedIds },
+      }).exec();
+
+      await Memory.updateMany(
+        { _id: { $in: relatedIds } },
+        {
+          $addToSet: { relatedMemories: newMemoryId },
+        }
+      ).exec();
+
+      // Cap relatedMemories to 10 per document
+      for (const relId of relatedIds) {
+        await Memory.findByIdAndUpdate(relId, [
+          {
+            $set: {
+              relatedMemories: { $slice: ["$relatedMemories", -10] },
+            },
+          },
+        ]).exec();
+      }
+
+      // --- V2: create typed MemoryAssociation documents ---
+      for (const result of related) {
+        const targetId = result.document.sourceId!.toString();
+        const targetCategory = result.document.metadata?.category;
+
+        // Determine relationship type
+        let relationType = AssociationRelationType.SIMILAR_TO;
+        if (
+          category &&
+          targetCategory &&
+          category === targetCategory
+        ) {
+          relationType = AssociationRelationType.TOPIC_LINK;
+        }
+
+        try {
+          await MemoryAssociation.createBidirectional(
+            userId,
+            newMemoryId,
+            targetId,
+            relationType,
+            result.score // Use similarity score as strength
+          );
+        } catch (assocError: any) {
+          // Ignore duplicate key errors (association already exists)
+          if (assocError?.code !== 11000) {
+            console.warn(
+              `[MemoryService] Failed to create association: ${assocError}`
+            );
+          }
+        }
+      }
+
+      console.debug(
+        `[MemoryService] Linked memory ${newMemoryId} to ${relatedIds.length} related memories (V1+V2)`
+      );
+    } catch (error) {
+      console.warn(`[MemoryService] Error linking related memories: ${error}`);
+    }
+  }
+
+  /**
+   * Dual-write a V1 Memory to the V2 collection (fire-and-forget).
+   */
+  private async _dualWriteV2(
+    v1Memory: IMemory,
+    emotionalTags?: IEmotionalTag[]
+  ): Promise<void> {
+    try {
+      const v2Data = v1ToV2(v1Memory);
+
+      // Override with actual emotional tags if provided
+      if (emotionalTags && emotionalTags.length > 0) {
+        v2Data.emotionalTags = emotionalTags;
+      }
+
+      // Propagate folderId from V1 metadata to V2 top-level field
+      if (v1Memory.metadata?.folderId) {
+        (v2Data as any).folderId = v1Memory.metadata.folderId;
+      }
+
+      const v2Doc = new MemoryV2({
+        ...v2Data,
+        _id: v1Memory._id, // Share the same _id for easy cross-referencing
+      });
+
+      await v2Doc.save();
+    } catch (error: any) {
+      // Ignore duplicate key errors (already dual-written)
+      if (error?.code !== 11000) {
+        console.warn(`[MemoryService] V2 dual-write error: ${error.message}`);
+      }
+    }
+  }
+
+  /**
+   * Get a memory in V2 format by ID.
+   */
+  async getMemoryV2(memoryId: string): Promise<any | null> {
+    try {
+      const v2 = await MemoryV2.findById(memoryId).lean().exec();
+      if (v2) return v2;
+
+      // Fallback: read from V1 and convert
+      const v1 = await Memory.findById(memoryId).lean().exec();
+      if (v1) return v1ToV2(v1 as IMemory);
+
+      return null;
+    } catch (error) {
+      console.error(`[MemoryService] Error getting V2 memory: ${error}`);
+      return null;
+    }
   }
 
   /**

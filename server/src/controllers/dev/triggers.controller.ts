@@ -6,7 +6,7 @@ import {
   ActionType,
   Action,
 } from "../../services/triggers.service";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+
 
 const router = Router();
 
@@ -15,9 +15,9 @@ const router = Router();
  *
  * GET /api/triggers
  */
-router.get("/", authMiddleware, (req: Request, res: Response) => {
+router.get("/", async (req: Request, res: Response) => {
   const userId = req.user.id;
-  const triggers = triggersService.getUserTriggers(userId);
+  const triggers = await triggersService.getUserTriggers(userId);
 
   return res.status(200).json({
     success: true,
@@ -30,9 +30,9 @@ router.get("/", authMiddleware, (req: Request, res: Response) => {
  *
  * GET /api/triggers/:id
  */
-router.get("/:id", authMiddleware, (req: Request, res: Response) => {
+router.get("/:id", async (req: Request, res: Response) => {
   const triggerId = req.params.id;
-  const trigger = triggersService.getTrigger(triggerId);
+  const trigger = await triggersService.getTrigger(triggerId);
 
   if (!trigger) {
     return res.status(404).json({
@@ -60,7 +60,7 @@ router.get("/:id", authMiddleware, (req: Request, res: Response) => {
  *
  * POST /api/triggers
  */
-router.post("/", authMiddleware, (req: Request, res: Response) => {
+router.post("/", async (req: Request, res: Response) => {
   const userId = req.user.id;
   const { name, type, conditions, actions, description } = req.body;
 
@@ -101,7 +101,7 @@ router.post("/", authMiddleware, (req: Request, res: Response) => {
   }
 
   try {
-    const trigger = triggersService.createTrigger(
+    const trigger = await triggersService.createTrigger(
       userId,
       name,
       type as TriggerType,
@@ -128,11 +128,11 @@ router.post("/", authMiddleware, (req: Request, res: Response) => {
  *
  * PUT /api/triggers/:id
  */
-router.put("/:id", authMiddleware, (req: Request, res: Response) => {
+router.put("/:id", async (req: Request, res: Response) => {
   const triggerId = req.params.id;
   const { name, conditions, actions, description, isActive } = req.body;
 
-  const existingTrigger = triggersService.getTrigger(triggerId);
+  const existingTrigger = await triggersService.getTrigger(triggerId);
 
   if (!existingTrigger) {
     return res.status(404).json({
@@ -188,7 +188,7 @@ router.put("/:id", authMiddleware, (req: Request, res: Response) => {
   if (isActive !== undefined) updates.isActive = Boolean(isActive);
 
   try {
-    const updatedTrigger = triggersService.updateTrigger(triggerId, updates);
+    const updatedTrigger = await triggersService.updateTrigger(triggerId, updates);
 
     return res.status(200).json({
       success: true,
@@ -208,10 +208,10 @@ router.put("/:id", authMiddleware, (req: Request, res: Response) => {
  *
  * DELETE /api/triggers/:id
  */
-router.delete("/:id", authMiddleware, (req: Request, res: Response) => {
+router.delete("/:id", async (req: Request, res: Response) => {
   const triggerId = req.params.id;
 
-  const existingTrigger = triggersService.getTrigger(triggerId);
+  const existingTrigger = await triggersService.getTrigger(triggerId);
 
   if (!existingTrigger) {
     return res.status(404).json({
@@ -228,7 +228,7 @@ router.delete("/:id", authMiddleware, (req: Request, res: Response) => {
     });
   }
 
-  const deleted = triggersService.deleteTrigger(triggerId);
+  const deleted = await triggersService.deleteTrigger(triggerId);
 
   return res.status(200).json({
     success: deleted,
@@ -243,10 +243,10 @@ router.delete("/:id", authMiddleware, (req: Request, res: Response) => {
  *
  * POST /api/triggers/:id/activate
  */
-router.post("/:id/activate", authMiddleware, (req: Request, res: Response) => {
+router.post("/:id/activate", async (req: Request, res: Response) => {
   const triggerId = req.params.id;
 
-  const existingTrigger = triggersService.getTrigger(triggerId);
+  const existingTrigger = await triggersService.getTrigger(triggerId);
 
   if (!existingTrigger) {
     return res.status(404).json({
@@ -263,7 +263,7 @@ router.post("/:id/activate", authMiddleware, (req: Request, res: Response) => {
     });
   }
 
-  const updatedTrigger = triggersService.activateTrigger(triggerId);
+  const updatedTrigger = await triggersService.activateTrigger(triggerId);
 
   return res.status(200).json({
     success: true,
@@ -278,11 +278,10 @@ router.post("/:id/activate", authMiddleware, (req: Request, res: Response) => {
  */
 router.post(
   "/:id/deactivate",
-  authMiddleware,
-  (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const triggerId = req.params.id;
 
-    const existingTrigger = triggersService.getTrigger(triggerId);
+    const existingTrigger = await triggersService.getTrigger(triggerId);
 
     if (!existingTrigger) {
       return res.status(404).json({
@@ -299,7 +298,7 @@ router.post(
       });
     }
 
-    const updatedTrigger = triggersService.deactivateTrigger(triggerId);
+    const updatedTrigger = await triggersService.deactivateTrigger(triggerId);
 
     return res.status(200).json({
       success: true,
@@ -315,11 +314,10 @@ router.post(
  */
 router.post(
   "/:id/execute",
-  authMiddleware,
   async (req: Request, res: Response) => {
     const triggerId = req.params.id;
 
-    const existingTrigger = triggersService.getTrigger(triggerId);
+    const existingTrigger = await triggersService.getTrigger(triggerId);
 
     if (!existingTrigger) {
       return res.status(404).json({

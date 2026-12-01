@@ -1,6 +1,6 @@
 import { Router } from "express";import { IActivity } from "../models/activity.model";
 import { activityService } from "../services/activity.service";
-import { authMiddleware } from "../middlewares/auth.middleware";
+
 
 const router = Router();
 
@@ -9,13 +9,13 @@ const router = Router();
  * @desc Get all activities for the authenticated user
  * @access Private
  */
-router.get("/", authMiddleware, async (req, res) => {
+router.get("/", async (req, res) => {
   try {
     const userId = req.user.id;
     const { active, sessionId, type, limit } = req.query;
 
     const activities = await activityService.getUserActivities(userId, {
-      active: active === "true" ? true : active === "false" ? false : undefined,
+      isActive: active === "true" ? true : active === "false" ? false : undefined,
       sessionId: sessionId as string,
       type: type as any,
       limit: limit ? parseInt(limit as string) : undefined,
@@ -33,7 +33,7 @@ router.get("/", authMiddleware, async (req, res) => {
  * @desc Get the current active activity for the user in a session
  * @access Private
  */
-router.get("/active", authMiddleware, async (req, res) => {
+router.get("/active", async (req, res) => {
   try {
     const userId = req.user.id;
     const { sessionId } = req.query;
@@ -63,7 +63,7 @@ router.get("/active", authMiddleware, async (req, res) => {
  * @desc Start a new activity
  * @access Private
  */
-router.post("/", authMiddleware, async (req, res) => {
+router.post("/", async (req, res) => {
   try {
     const userId = req.user.id;
     const { sessionId, type, name, initialState, metadata } = req.body;
@@ -95,7 +95,7 @@ router.post("/", authMiddleware, async (req, res) => {
  * @desc Update an activity state
  * @access Private
  */
-router.put("/:id", authMiddleware, async (req, res) => {
+router.put("/:id", async (req, res) => {
   try {
     const activityId = req.params.id;
     const { stateData, metadata } = req.body;
@@ -128,7 +128,7 @@ router.put("/:id", authMiddleware, async (req, res) => {
  * @desc End an activity
  * @access Private
  */
-router.delete("/:id", authMiddleware, async (req, res) => {
+router.delete("/:id", async (req, res) => {
   try {
     const activityId = req.params.id;
 
@@ -150,7 +150,7 @@ router.delete("/:id", authMiddleware, async (req, res) => {
  * @desc Process an activity command
  * @access Private
  */
-router.post("/command", authMiddleware, async (req, res) => {
+router.post("/command", async (req, res) => {
   try {
     const userId = req.user.id;
     const { sessionId, commandText, messageId } = req.body;

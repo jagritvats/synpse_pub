@@ -1,3 +1,4 @@
+// @ts-ignore — nodemailer types not available in frontend tsconfig
 import nodemailer from "nodemailer"
 
 // Configure email transporter
@@ -20,13 +21,13 @@ export async function sendVerificationEmail(email: string, name: string, code: s
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
         <h1 style="color: #000; text-align: center;">Verify your email address</h1>
         <p>Hello ${name},</p>
-        <p>Thank you for signing up for Synapse. Please use the following code to verify your email address:</p>
+        <p>Thank you for signing up for Synpse. Please use the following code to verify your email address:</p>
         <div style="background-color: #f9f9f9; padding: 15px; text-align: center; font-size: 24px; font-weight: bold; letter-spacing: 5px; margin: 20px 0;">
           ${code}
         </div>
         <p>This code will expire in 30 minutes.</p>
-        <p>If you did not sign up for Synapse, please ignore this email.</p>
-        <p>Best regards,<br>The Synapse Team</p>
+        <p>If you did not sign up for Synpse, please ignore this email.</p>
+        <p>Best regards,<br>The Synpse Team</p>
       </div>
     `,
   }

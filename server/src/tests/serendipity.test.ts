@@ -90,7 +90,7 @@ describe("SerendipityService", () => {
       expect(result[1].type).toBe("idea");
 
       expect(memoryService.getUserMemories).toHaveBeenCalledWith("user123");
-      expect(contextService.generateContext).toHaveBeenCalledWith(true, true);
+      expect(contextService.generateContext).toHaveBeenCalledWith(true, true, "user123");
       expect(aiService.generateResponse).toHaveBeenCalled();
     });
 
@@ -116,7 +116,7 @@ describe("SerendipityService", () => {
 
       expect(result).toEqual([]);
       expect(memoryService.getUserMemories).toHaveBeenCalledWith("user123");
-      expect(contextService.generateContext).toHaveBeenCalledWith(true, true);
+      expect(contextService.generateContext).toHaveBeenCalledWith(true, true, "user123");
       expect(aiService.generateResponse).toHaveBeenCalled();
     });
   });
@@ -162,7 +162,7 @@ describe("SerendipityService", () => {
       expect(summaryService.generateUserSummary).toHaveBeenCalledWith(
         "user123"
       );
-      expect(contextService.generateContext).toHaveBeenCalledWith(true, true);
+      expect(contextService.generateContext).toHaveBeenCalledWith(true, true, "user123");
       expect(aiService.generateResponse).toHaveBeenCalled();
     });
   });
@@ -196,7 +196,7 @@ describe("SerendipityService", () => {
       expect(result?.title).toBe("Serendipitous Moment");
       expect(result?.type).toBe("activity");
 
-      expect(contextService.generateContext).toHaveBeenCalledWith(true, true);
+      expect(contextService.generateContext).toHaveBeenCalledWith(true, true, "user123");
       expect(memoryService.getRelevantMemories).toHaveBeenCalledWith(
         "user123",
         "Current context",
@@ -225,7 +225,7 @@ describe("SerendipityService", () => {
         await serendipityService.generateSerendipitousMoment("user123");
 
       expect(result).toBeNull();
-      expect(contextService.generateContext).toHaveBeenCalledWith(true, true);
+      expect(contextService.generateContext).toHaveBeenCalledWith(true, true, "user123");
       expect(memoryService.getRelevantMemories).toHaveBeenCalledWith(
         "user123",
         "Current context",

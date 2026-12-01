@@ -10,6 +10,8 @@ export interface IVectorDocument extends Document {
   type: string; // Indicates the type of vector document (memory, message, etc.)
   sourceId?: string; // ID of the source document (memory, message, etc.)
   isDeleted?: boolean; // Flag to mark the document as deleted
+  embeddingDimension?: number; // Dimension of the embedding vector
+  embeddingProvider?: string; // Provider that generated the embedding (google, ollama)
 }
 
 /**
@@ -52,6 +54,12 @@ const VectorDocumentSchema = new Schema<IVectorDocument>(
       default: false,
       index: true,
     },
+    embeddingDimension: {
+      type: Number,
+    },
+    embeddingProvider: {
+      type: String,
+    },
   },
   {
     timestamps: true,
@@ -60,6 +68,8 @@ const VectorDocumentSchema = new Schema<IVectorDocument>(
 
 // Create compound indexes for efficient querying
 VectorDocumentSchema.index({ userId: 1, type: 1 });
+VectorDocumentSchema.index({ userId: 1, type: 1, isDeleted: 1 });
+VectorDocumentSchema.index({ sourceId: 1 });
 
 // Create the model
 export const VectorDocument = mongoose.model<IVectorDocument>(

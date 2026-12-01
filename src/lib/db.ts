@@ -1,3 +1,4 @@
+// @ts-ignore — mongodb types not available in frontend tsconfig
 import { MongoClient, type Db } from "mongodb"
 
 if (!process.env.MONGODB_URI) {
@@ -24,7 +25,7 @@ if (process.env.NODE_ENV === "development") {
     globalWithMongo._mongoClientPromise = client.connect()
     globalWithMongo._mongoDb = client.db(process.env.MONGODB_DB || "synapse")
   }
-  clientPromise = globalWithMongo._mongoClientPromise
+  clientPromise = globalWithMongo._mongoClientPromise as Promise<MongoClient>
   db = globalWithMongo._mongoDb as Db
 } else {
   // In production mode, it's best to not use a global variable.

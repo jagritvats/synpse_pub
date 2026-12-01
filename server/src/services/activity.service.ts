@@ -14,14 +14,16 @@ import { ContextDuration } from "../interfaces/context-duration.enum";
 import { ActivityContext } from "../interfaces/context.interface";
 import { loggerFactory } from "../utils/logger.service";
 import { companionStateService } from "./companion-state.service";
+import { userStateService } from "./user-state.service";
 import { activityFactoryService } from "./activity-factory.service";
 import { aiService } from "./ai.service"; // Import AI service
 import { log } from "console";
 import MessageModel, { IMessage } from "../models/message.model"; // Correct import
 import { memoryService, MemoryCategory, MemoryType } from "./memory.service";
+import { memoryEncoderService } from "./memory-encoder.service";
 import { chatSessionManager } from "../services/chat-session.service";
 import { modelEnum } from "../constants/models";
-import { sseConnections } from "../controllers/chat.controller";
+import { sseConnectionRegistry } from "./sse-connection-registry.service";
 import mongoose from "mongoose";
 
 const logger = loggerFactory.getLogger("ActivityService");
@@ -195,8 +197,9 @@ class ActivityService {
 
     // Notify client via SSE that the activity has ended
     try {
-      if (sseConnections[activity.sessionId]) {
-        sseConnections[activity.sessionId].send(
+      if (sseConnectionRegistry.hasOpenSession(activity.sessionId)) {
+        sseConnectionRegistry.sendToSession(
+          activity.sessionId,
           {
             activityId: activity._id,
             isActive: false,
@@ -309,26 +312,17 @@ class ActivityService {
           assistantMessage
         );
 
-        // Apply AI-derived state data updates
-        if (Object.keys(aiUpdates.dataUpdates).length > 0) {
-          Object.assign(activity.state.data, aiUpdates.dataUpdates);
-          // Don't necessarily mark modified here, let the specific helper do it if needed
-          // needsStateMarkModified = true;
-        }
+        // Apply AI-derived state data updates and/or events via the proper merge handler
+        const hasDataUpdates = Object.keys(aiUpdates.dataUpdates).length > 0;
+        const hasNewEvents = aiUpdates.newEvents && aiUpdates.newEvents.length > 0;
 
-        // Apply AI-derived new events
-        if (
-          aiUpdates.newEvents &&
-          aiUpdates.newEvents.length > 0 &&
-          activity.type === ActivityType.ROLEPLAY
-        ) {
-          // We pass newEvents directly to the specific update function
+        if ((hasDataUpdates || hasNewEvents) && activity.type === ActivityType.ROLEPLAY) {
           this._updateRoleplayState(
             activity,
             aiUpdates.dataUpdates as any,
-            aiUpdates.newEvents
+            aiUpdates.newEvents || null
           );
-          needsStateMarkModified = true; // Events modified state
+          needsStateMarkModified = true;
         }
 
         // Apply potential AI-derived goal updates
@@ -489,6 +483,8 @@ class ActivityService {
       currentState.currentScene = stateUpdates.currentScene;
     if (stateUpdates.mood !== undefined) currentState.mood = stateUpdates.mood;
     if (stateUpdates.plot !== undefined) currentState.plot = stateUpdates.plot;
+    if (stateUpdates.narrativeState !== undefined)
+      currentState.narrativeState = stateUpdates.narrativeState;
 
     // Update characters array
     if (stateUpdates.characters && Array.isArray(stateUpdates.characters)) {
@@ -552,6 +548,16 @@ class ActivityService {
         ...newEvents,
       ].slice(-20);
       logger.debug(`Added ${newEvents.length} event(s) to logs.`);
+
+      // Check if event summary cache needs refreshing
+      const eventLogLength = currentState.eventLog?.length || 0;
+      const coveredUpTo = currentState.eventSummaryCache?.coveredUpToIndex || 0;
+      if (eventLogLength - coveredUpTo > 10) {
+        // Trigger async summary generation (non-blocking)
+        this._refreshEventSummaryCache(currentState, activity.userId, String(activity._id)).catch((err) =>
+          logger.warn(`Failed to refresh event summary cache: ${err}`)
+        );
+      }
     }
 
     // Update items and locations (simple merge for now)
@@ -569,6 +575,61 @@ class ActivityService {
     }
 
     // No need to call markModified here, it's handled in the calling function
+  }
+
+  /**
+   * Async refresh of the event summary cache. Summarizes older events
+   * so _formatRoleplayStateForPrompt doesn't need to call AI on every message.
+   */
+  private async _refreshEventSummaryCache(
+    rpState: IRoleplayState,
+    userId: string,
+    activityId: string
+  ): Promise<void> {
+    const eventLog = rpState.eventLog || [];
+    if (eventLog.length === 0) return;
+
+    // Summarize all events except the most recent 10
+    const eventsToSummarize = eventLog.slice(0, eventLog.length - 10);
+    if (eventsToSummarize.length === 0) return;
+
+    const olderEventsContext = eventsToSummarize
+      .map((e) => `- ${e.event} (${e.mood || "neutral"} mood)`)
+      .join("\n");
+
+    const summaryPrompt = `Summarize the following sequence of past roleplay events into a very brief narrative (max 30 words):
+Events:
+${olderEventsContext}
+Brief Summary:`;
+
+    try {
+      const response = await aiService.generateAuxiliaryResponse(
+        summaryPrompt,
+        { model: modelEnum.gemma3o4b, max_tokens: 80, temperature: 0.55 },
+        "You're recapping what just happened in your shared story with your person. Brief and vivid.",
+        userId,
+        {
+          family: "auxiliary",
+          feature: "activity",
+          userId,
+          activityId,
+          sourceService: "ActivityService",
+        }
+      );
+      const summary = response.text.trim().replace(/\n/g, " ");
+
+      if (summary && summary !== "[Error generating auxiliary response]") {
+        rpState.eventSummaryCache = {
+          summary,
+          coveredUpToIndex: eventsToSummarize.length,
+        };
+        logger.debug(
+          `Refreshed event summary cache covering ${eventsToSummarize.length} events`
+        );
+      }
+    } catch (err) {
+      logger.warn(`Failed to generate event summary for cache: ${err}`);
+    }
   }
 
   /**
@@ -670,6 +731,8 @@ class ActivityService {
     const assistantMessageContent = assistantMessage.trim();
 
     // 3. Construct the prompt for AI
+    const rpState = activity.state.data as IRoleplayState;
+    const currentNarrative = rpState.narrativeState;
     const prompt = `
 Analyze the following conversation snippet from a roleplay activity.
 Identify changes or confirmations for the following state fields based *only* on the LATEST user and assistant messages:
@@ -681,6 +744,7 @@ Identify changes or confirmations for the following state fields based *only* on
 +- newEvents: (List strings describing significant events/actions that just happened, max 3)
 - characterUpdates: (List any changes to character status or mood. Format as: { "name": "...", "status": "...", "mood": "..." })
 -- keyEvents: (List any significant plot points or actions that occurred in the latest exchange, max 3)
++- narrativeState: (Track the dramatic arc. tension: 1-10 how intense/dramatic the scene feels. arc: one of "setup"|"rising"|"climax"|"falling"|"resolution". nextBeat: ~10 words describing what should naturally happen next in the story.)
 +
 +Conversation History (Oldest to Newest):
 +${historyText}
@@ -698,7 +762,8 @@ Identify changes or confirmations for the following state fields based *only* on
         mood: ${activity.state.data.mood ? `"${activity.state.data.mood}"` : "null"},
         currentLocation: ${activity.state.data.currentLocation ? `"${activity.state.data.currentLocation}"` : "null"},
         userGoal: ${activity.userGoal ? `"${activity.userGoal}"` : "null"},
-        assistantGoal: ${activity.assistantGoal ? `"${activity.assistantGoal}"` : "null"}
+        assistantGoal: ${activity.assistantGoal ? `"${activity.assistantGoal}"` : "null"},
+        narrativeState: ${currentNarrative ? `{"tension": ${currentNarrative.tension}, "arc": "${currentNarrative.arc}", "nextBeat": ${currentNarrative.nextBeat ? `"${currentNarrative.nextBeat}"` : "null"}}` : '{"tension": 3, "arc": "setup", "nextBeat": null}'}
     },
     characterUpdates: [],
     newEvents: []
@@ -711,7 +776,15 @@ Identify changes or confirmations for the following state fields based *only* on
         prompt,
         { model: modelEnum.gemma3o4b, temperature: 0.3, max_tokens: 300 }, // Use a small, focused model
         "You are an AI assistant analyzing conversation for state changes. Output ONLY valid JSON.",
-        activity.userId
+        activity.userId,
+        {
+          family: "auxiliary",
+          feature: "activity",
+          userId: activity.userId,
+          sessionId: activity.sessionId,
+          activityId: activity._id,
+          sourceService: "ActivityService",
+        }
       );
 
       responseText = response.text.trim().replace(/```json\n?|\n?```/g, "");
@@ -730,16 +803,20 @@ Identify changes or confirmations for the following state fields based *only* on
           } = { dataUpdates: {}, newEvents: null };
 
           // Extract top-level state data updates (excluding goals)
+          // Filter out null values — AI uses null to mean "no change"
           if (parsedUpdates.dataUpdates) {
-            if (parsedUpdates.dataUpdates.currentScene !== undefined)
+            if (parsedUpdates.dataUpdates.currentScene !== undefined && parsedUpdates.dataUpdates.currentScene !== null)
               result.dataUpdates.currentScene =
                 parsedUpdates.dataUpdates.currentScene;
-            if (parsedUpdates.dataUpdates.mood !== undefined)
+            if (parsedUpdates.dataUpdates.mood !== undefined && parsedUpdates.dataUpdates.mood !== null)
               result.dataUpdates.mood = parsedUpdates.dataUpdates.mood;
-            if (parsedUpdates.dataUpdates.currentLocation !== undefined)
+            if (parsedUpdates.dataUpdates.currentLocation !== undefined && parsedUpdates.dataUpdates.currentLocation !== null)
               result.dataUpdates.currentLocation =
                 parsedUpdates.dataUpdates.currentLocation;
             // Do NOT extract goals here, they are handled separately below
+            if (parsedUpdates.dataUpdates.narrativeState !== undefined && parsedUpdates.dataUpdates.narrativeState !== null)
+              result.dataUpdates.narrativeState =
+                parsedUpdates.dataUpdates.narrativeState;
           }
 
           // Extract character updates
@@ -864,6 +941,7 @@ Identify changes or confirmations for the following state fields based *only* on
       return "No recent messages available for this activity.";
     }
 
+    const userTimezone = await userStateService.getUserTimezone(activity.userId);
     // Get the last 'limit' message IDs
     const recentMessageIds = activity.messageIds.slice(-limit);
 
@@ -895,7 +973,7 @@ Identify changes or confirmations for the following state fields based *only* on
             msg: Pick<IMessage, "role" | "content" | "timestamp" | "isDeleted">
           ) => {
             const prefix = msg.isDeleted ? "[DELETED] " : "";
-            return `${prefix}${msg.role.toUpperCase()} (${new Date(msg.timestamp).toLocaleTimeString()}): ${msg.content}`;
+            return `${prefix}${msg.role.toUpperCase()} (${new Date(msg.timestamp).toLocaleTimeString("en-US", { timeZone: userTimezone })}): ${msg.content}`;
           }
         )
         .join("\n---\n");
@@ -970,7 +1048,9 @@ Identify changes or confirmations for the following state fields based *only* on
     }
 
     // Determine if we should prompt for continuation
+    // Skip drift detection for roleplay — users naturally have OOC conversation
     const shouldPromptContinuation =
+      activity.type !== "roleplay" &&
       activity.engagement.consecutiveIrrelevantMessages >=
         IRRELEVANT_THRESHOLD &&
       (!activity.engagement.lastPromptTime ||
@@ -1289,7 +1369,7 @@ Identify changes or confirmations for the following state fields based *only* on
     // --- End Commands ---
     const endActivityMatch =
       // Regex 1: Matches /command OR /command anything_else (doesn't care what follows)
-      lowerCommandText.match(/^\/(end|stop|exit|quit|endactivity)\b/i) ||
+      lowerCommandText.match(/^\/(end|stop|exit|quit|endactivity|stopactivity)\b/i) ||
       // Regex 2: Matches command OR command the/current activity/type
       lowerCommandText.match(
         /^(end|stop|exit|quit)\b(?:\s+(?:the|current)?\s*(?:activity|roleplay|game|brainstorm))?\s*$/i
@@ -1389,6 +1469,7 @@ Identify changes or confirmations for the following state fields based *only* on
     );
 
     try {
+      const userTimezone = await userStateService.getUserTimezone(activity.userId);
       // 1. Construct context for summarization using eventLog
       let summaryContext = `Activity Type: ${activity.type}\nActivity Name: ${activity.name}\n`;
       if (activity.goal) summaryContext += `Overall Goal: ${activity.goal}\n`;
@@ -1415,7 +1496,7 @@ Identify changes or confirmations for the following state fields based *only* on
             .slice(-30) // Limit context size for summary prompt
             .map(
               (e) =>
-                `- ${e.event} (${e.mood || "neutral"} mood, ${e.timestamp.toLocaleTimeString()})`
+                `- ${e.event} (${e.mood || "neutral"} mood, ${new Date(e.timestamp).toLocaleTimeString("en-US", { timeZone: userTimezone })})`
             )
             .join("\n");
           summaryContext += `Event Log Highlights:\n${eventLogSummary}\n`;
@@ -1451,9 +1532,17 @@ Concise Activity Summary (max 6 lines):`;
       );
       const summaryResponse = await aiService.generateAuxiliaryResponse(
         prompt,
-        { model: modelEnum.gemma3o4b, max_tokens: 300, temperature: 0.5 },
-        "You are an AI assistant summarizing completed activities.",
-        activity.userId
+        { model: modelEnum.gemma3o4b, max_tokens: 300, temperature: 0.65 },
+        "You're remembering an activity you shared with your person. Capture what mattered, not just what happened.",
+        activity.userId,
+        {
+          family: "auxiliary",
+          feature: "activity",
+          userId: activity.userId,
+          sessionId: activity.sessionId,
+          activityId: activity._id,
+          sourceService: "ActivityService",
+        }
       );
 
       const summaryText = summaryResponse.text.trim();
@@ -1472,23 +1561,19 @@ Concise Activity Summary (max 6 lines):`;
         `[_summarizeAndRecordActivity] Generated summary for ${activityId}: ${summaryText.substring(0, 100)}...`
       );
 
-      // 4. Save Summary to Memory
-      const memory = await memoryService.addMemory(
+      // 4. Save Summary to Memory via MemoryEncoderService (as structured episode)
+      const memory = await memoryEncoderService.encodeEpisode(
         activity.userId,
+        {
+          what: `${activity.type} activity: ${activity.name}. ${summaryText}`,
+          when: activity.endTime || new Date(),
+          significance: 7,
+        },
         `Summary of '${activity.name}' (${activity.type}): ${summaryText}`,
-        MemoryType.PERMANENT, // Keep summaries long-term
-        "activity-summary-service",
+        8, // High importance for activity summaries
         {
           activityId: activityId,
-          activityType: activity.type,
-          activityName: activity.name,
-          originalGoal: activity.goal,
-          userGoal: activity.userGoal,
-          assistantGoal: activity.assistantGoal,
-          endTime: activity.endTime?.toISOString(),
-        },
-        8, // High importance for activity summaries
-        MemoryCategory.CUSTOM // Or define ACTIVITY_SUMMARY category
+        }
       );
 
       // 5. Update Activity with Memory ID

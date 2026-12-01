@@ -1,9 +1,12 @@
 import type { User } from "@/lib/types"
+
+// Extend User locally for subscription field
+type DashboardUser = User & { subscription?: string };
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 
 interface DashboardContentProps {
-  user: User
+  user: DashboardUser
 }
 
 export function DashboardContent({ user }: DashboardContentProps) {
@@ -45,7 +48,7 @@ export function DashboardContent({ user }: DashboardContentProps) {
           <CardTitle className="text-sm font-medium">AI Companion</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="text-2xl font-bold">Synapse</div>
+          <div className="text-2xl font-bold">Synapy</div>
           <p className="text-xs text-muted-foreground">Your personal AI companion</p>
         </CardContent>
       </Card>

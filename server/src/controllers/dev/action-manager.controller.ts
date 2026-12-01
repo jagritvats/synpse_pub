@@ -1,6 +1,7 @@
 import { Request, Response, Router } from "express";import { actionManager } from "../../services/action-manager.service";
-import { validateRequest } from "../../middlewares/auth.middleware";
-import { authMiddleware } from "../../middlewares/auth.middleware";
+// validateRequest was an alias for authMiddleware, not a body validator
+// Using inline validation instead
+
 
 /**
  * Controller for action manager related operations
@@ -21,7 +22,10 @@ class ActionManagerController {
       id: action.id,
       name: action.name,
       description: action.description,
-      parameters: action.getParameterDescriptions(),
+      parameters: action.parameters.reduce((acc: Record<string, string>, p) => {
+        acc[p.name] = `${p.description} (${p.type}${p.required ? ", required" : ""})`;
+        return acc;
+      }, {}),
     }));
 
     res.status(200).json(actions);
@@ -47,16 +51,6 @@ class ActionManagerController {
       return;
     }
 
-    // Validate request body
-    const validationError = validateRequest(req.body, [
-      { field: "parameters", type: "object", required: false },
-    ]);
-
-    if (validationError) {
-      res.status(400).json({ error: validationError });
-      return;
-    }
-
     // Add userId to parameters
     const parameters = {
       ...(req.body.parameters || {}),
@@ -64,11 +58,17 @@ class ActionManagerController {
     };
 
     try {
-      const result = await actionManager.executeAction(actionId, parameters);
+      const result = await actionManager.executeAction(actionId, parameters, {
+        userId,
+      });
       res.status(200).json({ result });
     } catch (error) {
       console.error(`Error executing action ${actionId}:`, error);
-      res.status(500).json({
+      const statusCode =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: number }).status) || 500
+          : 500;
+      res.status(statusCode).json({
         error: "Failed to execute action",
         message: error instanceof Error ? error.message : String(error),
       });
@@ -86,25 +86,19 @@ class ActionManagerController {
       return;
     }
 
-    // Validate request body
-    const validationError = validateRequest(req.body, [
-      { field: "context", type: "string", required: true },
-      { field: "maxSuggestions", type: "number", required: false },
-    ]);
+    const { context, maxSuggestions = 5 } = req.body;
 
-    if (validationError) {
-      res.status(400).json({ error: validationError });
+    if (!context || typeof context !== "string") {
+      res.status(400).json({ error: "context (string) is required" });
       return;
     }
 
-    const { context, maxSuggestions = 5 } = req.body;
-
     try {
-      const suggestions = await actionManager.getSuggestions(
-        context,
+      const allSuggestions = await actionManager.getSuggestedActions(
         userId,
-        maxSuggestions
+        context
       );
+      const suggestions = allSuggestions.slice(0, maxSuggestions);
 
       // Format the suggestions for API response
       const formattedSuggestions = suggestions.map((suggestion) => ({
@@ -112,7 +106,10 @@ class ActionManagerController {
         actionName: suggestion.action.name,
         actionDescription: suggestion.action.description,
         score: suggestion.score,
-        parameters: suggestion.action.getParameterDescriptions(),
+        parameters: suggestion.action.parameters.reduce((acc: Record<string, string>, p) => {
+          acc[p.name] = `${p.description} (${p.type}${p.required ? ", required" : ""})`;
+          return acc;
+        }, {}),
         suggestedParameters: suggestion.suggestedParameters || {},
       }));
 
@@ -129,7 +126,7 @@ const controller = new ActionManagerController();
 
 // Create and configure the router
 const router = Router();
-router.use(authMiddleware);
+// Auth applied at mount level in index.ts
 
 // Define routes
 router.get("/actions", controller.getAllActions.bind(controller));

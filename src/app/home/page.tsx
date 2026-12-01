@@ -1,219 +1,371 @@
 "use client"
 import { useState } from 'react'
-import { Button } from "../../components/ui/button"
-import { Input } from "../../components/ui/input"
 import { Card, CardContent } from "../../components/ui/card"
-import { Sparkles, Brain, Clock, Cloud, Zap, MessageSquare, ChevronDown } from "lucide-react"
+import { Input } from "../../components/ui/input"
+import { Button } from "../../components/ui/button"
+import { Sparkles, Brain, Clock, Heart, Zap, MessageSquare, Menu, X, Loader2, CheckCircle } from "lucide-react"
 import Link from 'next/link'
-import Image from 'next/image'
+import { apiClient } from '../../lib/api-client'
+import { PlayStoreBadge } from '../../components/play-store-badge'
+import { JsonLd } from '../../components/seo/json-ld'
+
+const FAQS: { q: string; a: string }[] = [
+  {
+    q: 'What is Synpse?',
+    a: 'Synpse is an AI companion platform. It is the home of Synapy — an AI companion designed to actually remember you, not reset every conversation. Persistent memory, emotional awareness, a background thinking loop, and proactive outreach.',
+  },
+  {
+    q: 'Who is Synapy?',
+    a: 'Synapy is the AI companion you talk to inside Synpse. Synapy holds memory across conversations, tracks its own emotional state, and thinks about your conversations in the background — so the next time you talk, it picks up where you left off.',
+  },
+  {
+    q: 'Is Synapy on Android?',
+    a: 'Yes. Synapy is available as a native Android app on the Google Play Store (com.synapy.app). The web app at synpse.app and the Android app share the same account, memory, and conversation history.',
+  },
+  {
+    q: 'How is Synapy different from ChatGPT?',
+    a: 'ChatGPT is a general assistant that loses context between sessions. Synapy is a companion that builds long-term memory of you, has its own emotional state and goals, runs a background thinking loop between conversations, and can proactively reach out (for example via Telegram). It is designed for ongoing relationship, not one-off tasks.',
+  },
+  {
+    q: 'Does Synapy remember our conversations?',
+    a: 'Yes. Synapy uses tiered memory — short-term, medium-term, long-term, and permanent — with consolidation, decay, and semantic retrieval. You can view, edit, and delete memories from the settings. Conversations months apart still feel continuous.',
+  },
+  {
+    q: 'Is Synpse free?',
+    a: 'Synpse offers a free tier and paid plans (Pro, Max) with higher rate limits and additional capabilities. The Android app is a free download; usage limits apply by plan.',
+  },
+  {
+    q: 'How does Synpse protect my data?',
+    a: 'Conversations and memories are tied to your account, are not used to train third-party models, and can be permanently deleted at any time. See the Privacy Policy for details on data handling, retention, and your rights.',
+  },
+]
 
 export default function LandingPage() {
-  const [email, setEmail] = useState('')
   const [isMenuOpen, setIsMenuOpen] = useState(false)
+  const [email, setEmail] = useState('')
+  const [submitState, setSubmitState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle')
+  const [errorMsg, setErrorMsg] = useState('')
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleWaitlistSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    // Handle email submission here
-    console.log('Submitted email:', email)
-    setEmail('')
+    if (!email.trim()) return
+
+    setSubmitState('loading')
+    setErrorMsg('')
+    try {
+      await apiClient('/waitlist/signup', {
+        method: 'POST',
+        body: { email: email.trim() },
+        includeAuth: false,
+      })
+      setSubmitState('success')
+      setEmail('')
+    } catch (err: any) {
+      setSubmitState('error')
+      setErrorMsg(err?.message || 'Something went wrong. Try again.')
+    }
   }
 
   return (
-    <div className="flex flex-col min-h-screen bg-gradient-to-b from-amber-50 to-orange-100">
-      <header className="px-4 lg:px-6 h-16 flex items-center sticky top-0 bg-white bg-opacity-80 backdrop-blur-md z-50">
-        <Link className="flex items-center justify-center" href="#">
-          <Sparkles className="h-8 w-8 mr-2 text-amber-500" />
-          <span className="font-bold text-xl">Serendipity</span>
-        </Link>
-        <nav className="ml-auto hidden md:flex gap-4 sm:gap-6">
-          <Link className="text-sm font-medium hover:text-amber-500 transition-colors" href="#features">
-            Features
+    <div className="flex flex-col min-h-screen bg-gradient-to-b from-amber-50 to-orange-50">
+      <JsonLd
+        id="ld-faq"
+        data={{
+          '@context': 'https://schema.org',
+          '@type': 'FAQPage',
+          mainEntity: FAQS.map(({ q, a }) => ({
+            '@type': 'Question',
+            name: q,
+            acceptedAnswer: { '@type': 'Answer', text: a },
+          })),
+        }}
+      />
+      {/* Header */}
+      <header className="sticky top-0 z-50 bg-white/80 backdrop-blur-md border-b border-amber-100">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 h-16 flex items-center">
+          <Link className="flex items-center" href="#">
+            <Sparkles className="h-6 w-6 mr-2 text-amber-500" />
+            <span className="font-bold text-lg">Synpse</span>
           </Link>
-          <Link className="text-sm font-medium hover:text-amber-500 transition-colors" href="#ideas">
-            Ideas
-          </Link>
-          <Link className="text-sm font-medium hover:text-amber-500 transition-colors" href="#cta">
-            Get Started
-          </Link>
-        </nav>
-        <Button
-          className="ml-auto md:hidden"
-          variant="ghost"
-          size="icon"
-          onClick={() => setIsMenuOpen(!isMenuOpen)}
-        >
-          <ChevronDown className={`h-4 w-4 transition-transform ${isMenuOpen ? 'rotate-180' : ''}`} />
-        </Button>
+          <nav className="ml-auto hidden md:flex gap-6 items-center">
+            <Link className="text-sm font-medium text-gray-600 hover:text-amber-600 transition-colors" href="#what-it-does">
+              What it does
+            </Link>
+            <Link className="text-sm font-medium text-gray-600 hover:text-amber-600 transition-colors" href="#how-it-works">
+              How it works
+            </Link>
+            <Link className="text-sm font-medium text-gray-600 hover:text-amber-600 transition-colors" href="#faq">
+              FAQ
+            </Link>
+            <Link className="text-sm font-medium text-gray-600 hover:text-amber-600 transition-colors" href="/login">
+              Sign in
+            </Link>
+            <Link
+              className="inline-flex h-9 items-center justify-center rounded-md bg-amber-500 px-4 text-sm font-medium text-white hover:bg-amber-600 transition-colors"
+              href="/register"
+            >
+              Get started
+            </Link>
+          </nav>
+          <button
+            className="ml-auto md:hidden p-2 rounded-md hover:bg-gray-100 transition-colors"
+            onClick={() => setIsMenuOpen(!isMenuOpen)}
+            aria-label="Toggle menu"
+          >
+            {isMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+        </div>
       </header>
+
+      {/* Mobile nav */}
       {isMenuOpen && (
-        <nav className="flex flex-col items-center gap-4 py-4 bg-white md:hidden">
-          <Link className="text-sm font-medium hover:text-amber-500 transition-colors" href="#features">
-            Features
+        <nav className="flex flex-col gap-1 py-3 px-4 bg-white border-b border-amber-100 md:hidden">
+          <Link className="py-2 text-sm font-medium text-gray-600 hover:text-amber-600" href="#what-it-does" onClick={() => setIsMenuOpen(false)}>
+            What it does
           </Link>
-          <Link className="text-sm font-medium hover:text-amber-500 transition-colors" href="#ideas">
-            Ideas
+          <Link className="py-2 text-sm font-medium text-gray-600 hover:text-amber-600" href="#how-it-works" onClick={() => setIsMenuOpen(false)}>
+            How it works
           </Link>
-          <Link className="text-sm font-medium hover:text-amber-500 transition-colors" href="#cta">
-            Get Started
+          <Link className="py-2 text-sm font-medium text-gray-600 hover:text-amber-600" href="/chat" onClick={() => setIsMenuOpen(false)}>
+            Sign in
+          </Link>
+          <Link
+            className="mt-2 inline-flex h-9 items-center justify-center rounded-md bg-amber-500 px-4 text-sm font-medium text-white hover:bg-amber-600 transition-colors w-full"
+            href="/register"
+            onClick={() => setIsMenuOpen(false)}
+          >
+            Get started
           </Link>
         </nav>
       )}
+
       <main className="flex-1">
-        <section className="w-full py-12 md:py-24 lg:py-32 xl:py-48">
-          <div className="container px-4 md:px-6">
-            <div className="flex flex-col items-center space-y-4 text-center">
-              <div className="space-y-2">
-                <h1 className="text-3xl font-bold tracking-tighter sm:text-4xl md:text-5xl lg:text-6xl/none">
-                  Meet Your Digital <span className="text-amber-500">Companion</span>
-                </h1>
-                <p className="mx-auto max-w-[700px] text-gray-500 md:text-xl dark:text-gray-400">
-                  Serendipity brings a touch of the unexpected to your digital life. It's not just an AI - it's a friend who's always up for an adventure.
-                </p>
+        {/* Hero */}
+        <section className="w-full py-16 sm:py-20 md:py-28 lg:py-36">
+          <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8">
+            <div className="flex flex-col items-center space-y-6 text-center">
+              <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold tracking-tight leading-[1.15]">
+                Meet Synapy.{' '}
+                <span className="text-amber-500">A companion that actually remembers you.</span>
+              </h1>
+              <p className="max-w-xl text-base sm:text-lg text-gray-600 leading-relaxed">
+                Synpse is the home of Synapy — an AI companion with persistent memory, emotional awareness, and an inner life that thinks about you between conversations.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-3 w-full sm:w-auto">
+                <Link
+                  className="inline-flex h-11 items-center justify-center rounded-md bg-amber-500 px-7 text-sm font-medium text-white hover:bg-amber-600 transition-colors"
+                  href="/register"
+                >
+                  Get started
+                </Link>
+                <Link
+                  className="inline-flex h-11 items-center justify-center rounded-md border border-gray-200 bg-white px-7 text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors"
+                  href="/login"
+                >
+                  Sign in
+                </Link>
               </div>
-              <div className="space-x-4">
-                <Link
-                  className="inline-flex h-9 items-center justify-center rounded-md bg-amber-500 px-4 py-2 text-sm font-medium text-white shadow transition-colors hover:bg-amber-600 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 disabled:pointer-events-none disabled:opacity-50"
-                  href="/chat"
-                >
-                  Chat
-                </Link>
-                <Link
-                  className="inline-flex h-9 items-center justify-center rounded-md border border-gray-200 bg-white px-4 py-2 text-sm font-medium shadow-sm transition-colors hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gray-950 disabled:pointer-events-none disabled:opacity-50"
-                  href="/onboard"
-                >
-                  Join Us
-                </Link>
-                <Link
-                  className="inline-flex h-9 items-center justify-center rounded-md border bg-amber-700  border-gray-200 bg-white px-4 py-2 text-sm font-medium shadow-sm transition-colors hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gray-950 disabled:pointer-events-none disabled:opacity-50"
-                  href="#features"
-                >
-                  Discover More
-                </Link>
+              <div className="pt-3 flex flex-col items-center gap-2">
+                <span className="text-xs text-gray-500">Synapy on Android</span>
+                <PlayStoreBadge />
               </div>
             </div>
           </div>
         </section>
-        <section id="features" className="w-full py-12 md:py-24 lg:py-32">
-          <div className="container px-4 md:px-6">
-            <h2 className="text-3xl font-bold tracking-tighter sm:text-5xl text-center mb-12">What Makes Us Different</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+
+        {/* Features */}
+        <section id="what-it-does" className="w-full py-14 sm:py-16 md:py-24 bg-white">
+          <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-10 md:mb-14">
+              <h2 className="text-2xl sm:text-3xl md:text-4xl font-bold tracking-tight">Built differently</h2>
+              <p className="mt-3 text-gray-500 max-w-xl mx-auto text-sm sm:text-base">
+                Not a chatbot that resets every session. Synapy is designed to feel like someone who actually knows you.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
               <FeatureCard
-                icon={<Brain className="h-10 w-10 mb-4 text-amber-500" />}
-                title="Contextual Understanding"
-                description="We remember your tasks, goals, and preferences, making every interaction feel personal and relevant."
+                icon={<Brain className="h-5 w-5 text-amber-600" />}
+                title="Persistent memory"
+                description="Remembers facts, preferences, and past conversations — not as a log, but as lived knowledge that shapes how it responds to you."
               />
               <FeatureCard
-                icon={<Clock className="h-10 w-10 mb-4 text-green-500" />}
-                title="Adaptive Memory"
-                description="Short or long-term, we recall your experiences to provide timely and meaningful insights."
+                icon={<Clock className="h-5 w-5 text-amber-600" />}
+                title="Thinks between conversations"
+                description="Has its own background thinking loop — it reflects on what you've talked about, forms insights, and carries them into the next conversation."
               />
               <FeatureCard
-                icon={<Cloud className="h-10 w-10 mb-4 text-blue-500" />}
-                title="Environmental Awareness"
-                description="We consider factors like time and weather to offer practical, in-the-moment assistance."
+                icon={<Heart className="h-5 w-5 text-amber-600" />}
+                title="Emotional awareness"
+                description="Tracks its own emotional state and yours over time. Responds differently when you're stressed, excited, or just need someone to talk to."
               />
               <FeatureCard
-                icon={<Zap className="h-10 w-10 mb-4 text-yellow-500" />}
-                title="Curated Updates"
-                description="Stay informed with personalized news and events that matter to you, minus the noise."
+                icon={<MessageSquare className="h-5 w-5 text-amber-600" />}
+                title="Real back-and-forth"
+                description="Asks follow-up questions, holds context mid-conversation, and pushes back when it disagrees — without being a yes-machine."
               />
               <FeatureCard
-                icon={<MessageSquare className="h-10 w-10 mb-4 text-pink-500" />}
-                title="Natural Conversations"
-                description="Engage in genuine dialogues that go beyond simple queries and responses."
+                icon={<Zap className="h-5 w-5 text-amber-600" />}
+                title="Proactive outreach"
+                description="Can reach out to you on Telegram when it has something to say — not because it's scheduled, but because it thought of you."
               />
               <FeatureCard
-                icon={<Sparkles className="h-10 w-10 mb-4 text-indigo-500" />}
-                title="Serendipitous Discoveries"
-                description="Experience the joy of unexpected connections and insights in your daily routine."
+                icon={<Sparkles className="h-5 w-5 text-amber-600" />}
+                title="Goals and growth"
+                description="Tracks what you're working toward and brings it up when relevant. Notices patterns in you over time that you might not see yourself."
               />
             </div>
           </div>
         </section>
-        <section id="ideas" className="w-full py-12 md:py-24 lg:py-32 bg-white">
-          <div className="container px-4 md:px-6">
-            <h2 className="text-3xl font-bold tracking-tighter sm:text-5xl text-center mb-12">Expanding Possibilities</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-              <Card className="hover:shadow-lg transition-shadow">
-                <CardContent className="p-6">
-                  <h3 className="text-xl font-bold mb-2">Personalized Learning</h3>
-                  <p>Discover new interests and deepen your knowledge with tailored learning paths that adapt to your pace and style.</p>
-                </CardContent>
-              </Card>
-              <Card className="hover:shadow-lg transition-shadow">
-                <CardContent className="p-6">
-                  <h3 className="text-xl font-bold mb-2">Emotional Intelligence</h3>
-                  <p>Experience interactions that understand and respond to the nuances of human emotion, providing support when you need it most.</p>
-                </CardContent>
-              </Card>
-              <Card className="hover:shadow-lg transition-shadow">
-                <CardContent className="p-6">
-                  <h3 className="text-xl font-bold mb-2">Creative Catalyst</h3>
-                  <p>Unlock your creative potential with AI-assisted brainstorming and idea generation tailored to your unique thought processes.</p>
-                </CardContent>
-              </Card>
-              <Card className="hover:shadow-lg transition-shadow">
-                <CardContent className="p-6">
-                  <h3 className="text-xl font-bold mb-2">Future Insights</h3>
-                  <p>Explore potential outcomes and make informed decisions with our advanced predictive modeling capabilities.</p>
-                </CardContent>
-              </Card>
+
+        {/* How it works */}
+        <section id="how-it-works" className="w-full py-14 sm:py-16 md:py-24 bg-amber-50/60">
+          <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-10 md:mb-14">
+              <h2 className="text-2xl sm:text-3xl md:text-4xl font-bold tracking-tight">How it works</h2>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-8 md:gap-6">
+              <StepCard
+                step={1}
+                title="Start talking"
+                description="Talk about anything — your day, what's on your mind, something you're working through. No specific format required."
+              />
+              <StepCard
+                step={2}
+                title="It listens and reflects"
+                description="Synapy builds memory over time and thinks in the background — forming a real picture of who you are, not just what you said last."
+              />
+              <StepCard
+                step={3}
+                title="Gets better over time"
+                description="Each conversation builds on the last. The longer you talk, the more it understands — and the more useful it actually becomes."
+              />
             </div>
           </div>
         </section>
-        <section id="cta" className="w-full py-12 md:py-24 lg:py-32 bg-amber-500 text-white">
-          <div className="container px-4 md:px-6">
-            <div className="flex flex-col items-center space-y-4 text-center">
-              <div className="space-y-2">
-                <h2 className="text-3xl font-bold tracking-tighter sm:text-5xl">Ready to Explore?</h2>
-                <p className="mx-auto max-w-[600px] text-amber-100 md:text-xl/relaxed lg:text-base/relaxed xl:text-xl/relaxed">
-                  Join our community and be among the first to experience a new kind of digital companionship.
-                </p>
+
+        {/* FAQ */}
+        <section id="faq" className="w-full py-14 sm:py-16 md:py-24 bg-white">
+          <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-10 md:mb-14">
+              <h2 className="text-2xl sm:text-3xl md:text-4xl font-bold tracking-tight">Frequently asked questions</h2>
+              <p className="mt-3 text-gray-500 text-sm sm:text-base">Everything you need to know about Synpse and Synapy.</p>
+            </div>
+            <div className="space-y-4">
+              {FAQS.map(({ q, a }) => (
+                <details key={q} className="group rounded-lg border border-gray-100 bg-amber-50/30 p-5 open:bg-white open:shadow-sm transition-all">
+                  <summary className="flex cursor-pointer items-center justify-between gap-4 font-semibold text-gray-900 list-none">
+                    <span>{q}</span>
+                    <span className="text-amber-500 text-xl leading-none transition-transform group-open:rotate-45">+</span>
+                  </summary>
+                  <p className="mt-3 text-sm sm:text-base text-gray-600 leading-relaxed">{a}</p>
+                </details>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* CTA + Waitlist */}
+        <section className="w-full py-14 sm:py-16 md:py-24 bg-amber-500 text-white">
+          <div className="mx-auto max-w-2xl px-4 sm:px-6 lg:px-8">
+            <div className="flex flex-col items-center space-y-6 text-center">
+              <h2 className="text-2xl sm:text-3xl md:text-4xl font-bold tracking-tight">Ready to meet Synapy?</h2>
+              <p className="max-w-md text-amber-100 text-base sm:text-lg">
+                Early access is open. Come say hello — or leave your email and we&apos;ll let you know when it&apos;s your turn.
+              </p>
+              <div className="flex flex-col sm:flex-row items-center gap-3 w-full sm:w-auto">
+                <Link
+                  className="inline-flex h-11 items-center justify-center rounded-md bg-white text-amber-600 px-8 text-sm font-semibold hover:bg-amber-50 transition-colors"
+                  href="/register"
+                >
+                  Get started
+                </Link>
+                <PlayStoreBadge />
               </div>
-              <div className="w-full max-w-sm space-y-2">
-                <form onSubmit={handleSubmit} className="flex space-x-2">
-                  <Input
-                    className="max-w-lg flex-1 bg-white text-amber-900 placeholder-amber-300"
-                    placeholder="Your email"
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    required
-                  />
-                  <Button type="submit" className="bg-white text-amber-500 hover:bg-amber-100">
-                    Join Waitlist
-                  </Button>
-                </form>
+
+              {/* Waitlist form */}
+              <div className="w-full max-w-md pt-2">
+                <p className="text-amber-200 text-xs mb-3">Or join the waitlist</p>
+                {submitState === 'success' ? (
+                  <div className="flex items-center justify-center gap-2 text-white text-sm py-2">
+                    <CheckCircle className="h-4 w-4" />
+                    <span>You&apos;re on the list. We&apos;ll be in touch.</span>
+                  </div>
+                ) : (
+                  <form onSubmit={handleWaitlistSubmit} className="flex gap-2">
+                    <Input
+                      className="flex-1 h-11 bg-white/10 border-white/20 text-white placeholder:text-amber-200 focus-visible:ring-white/30"
+                      placeholder="you@email.com"
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      required
+                      disabled={submitState === 'loading'}
+                    />
+                    <Button
+                      type="submit"
+                      className="h-11 bg-white text-amber-600 hover:bg-amber-50 font-medium px-5"
+                      disabled={submitState === 'loading'}
+                    >
+                      {submitState === 'loading' ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        'Join'
+                      )}
+                    </Button>
+                  </form>
+                )}
+                {submitState === 'error' && (
+                  <p className="text-amber-200 text-xs mt-2">{errorMsg}</p>
+                )}
               </div>
             </div>
           </div>
         </section>
       </main>
-      <footer className="flex flex-col gap-2 sm:flex-row py-6 w-full shrink-0 items-center px-4 md:px-6 border-t">
-        <p className="text-xs text-gray-500">© 2023 Serendipity. All rights reserved.</p>
-        <nav className="sm:ml-auto flex gap-4 sm:gap-6">
-          <Link className="text-xs hover:underline underline-offset-4" href="#">
-            Terms of Service
-          </Link>
-          <Link className="text-xs hover:underline underline-offset-4" href="#">
-            Privacy Policy
-          </Link>
-        </nav>
+
+      {/* Footer */}
+      <footer className="border-t border-gray-100">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-6 flex flex-col gap-2 sm:flex-row items-center">
+          <p className="text-xs text-gray-400">&copy; 2026 Synpse. All rights reserved.</p>
+          <nav className="sm:ml-auto flex gap-4 sm:gap-6">
+            <Link className="text-xs text-gray-400 hover:text-gray-600 underline-offset-4 hover:underline" href="/terms">
+              Terms of Service
+            </Link>
+            <Link className="text-xs text-gray-400 hover:text-gray-600 underline-offset-4 hover:underline" href="/privacy">
+              Privacy Policy
+            </Link>
+            <a className="text-xs text-gray-400 hover:text-gray-600 underline-offset-4 hover:underline" href="mailto:help@synpse.app">
+              Contact Us
+            </a>
+          </nav>
+        </div>
       </footer>
     </div>
   )
 }
 
-function FeatureCard({ icon, title, description }) {
+function FeatureCard({ icon, title, description }: { icon: React.ReactNode; title: string; description: string }) {
   return (
-    <Card className="group hover:shadow-lg transition-shadow">
-      <CardContent className="flex flex-col items-center text-center p-6">
-        <div className="mb-4 rounded-full bg-amber-100 p-2 group-hover:bg-amber-200 transition-colors">
+    <Card className="border border-gray-100 hover:shadow-md transition-shadow">
+      <CardContent className="p-5 sm:p-6">
+        <div className="mb-3 w-9 h-9 rounded-lg bg-amber-100 flex items-center justify-center shrink-0">
           {icon}
         </div>
-        <h3 className="text-lg font-bold mb-2">{title}</h3>
-        <p className="text-sm text-gray-500">{description}</p>
+        <h3 className="font-semibold text-sm sm:text-base mb-1.5">{title}</h3>
+        <p className="text-sm text-gray-500 leading-relaxed">{description}</p>
       </CardContent>
     </Card>
+  )
+}
+
+function StepCard({ step, title, description }: { step: number; title: string; description: string }) {
+  return (
+    <div className="flex flex-col items-center text-center space-y-3">
+      <div className="w-10 h-10 rounded-full bg-amber-500 text-white flex items-center justify-center font-bold text-sm shrink-0">
+        {step}
+      </div>
+      <h3 className="font-semibold text-sm sm:text-base">{title}</h3>
+      <p className="text-gray-500 text-sm leading-relaxed max-w-xs">{description}</p>
+    </div>
   )
 }

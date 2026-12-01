@@ -79,7 +79,7 @@ router.post("/:id/execute", authMiddleware, async (req, res) => {
     res.status(500).json({
       success: false,
       message: `Error executing action ${req.params.id}`,
-      error: error.message,
+      error: (error as Error).message,
     });
   }
 });
@@ -131,7 +131,7 @@ router.post("/suggest", authMiddleware, async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Error suggesting actions",
-      error: error.message,
+      error: (error as Error).message,
     });
   }
 });

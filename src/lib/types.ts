@@ -1,18 +1,58 @@
-import type { ObjectId } from "mongodb";
+type ObjectId = string;
+
+export type UserRole = "admin" | "user";
+export type UserPlan = "free" | "pro" | "max";
+export type UserStatus = "pending" | "approved" | "rejected" | "suspended";
+export type AuthProvider = "local" | "google";
+
+export interface PlanFeatures {
+  thinking: boolean;
+  activities: boolean;
+  telegram: boolean;
+  social: boolean;
+  imageGeneration: boolean;
+  voiceNotes: boolean;
+  // Journal-first pivot: AI threads + in-journal AI are paid add-ons.
+  // Optional because servers predating the pivot don't send them.
+  chat?: boolean;
+  journalAI?: boolean;
+}
+
+export interface AppMaintenanceConfig {
+  enabled: boolean;
+  title: string;
+  message: string;
+}
+
+export interface AppAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 export interface User {
   id: string;
+  username: string;
   name: string;
   email: string;
-  subscription: "FREE" | "PREMIUM";
-  verified: boolean;
+  role: UserRole;
+  status: UserStatus;
+  plan: UserPlan;
+  authProvider?: AuthProvider;
+  hasPassword?: boolean;
+  planFeatures?: PlanFeatures;
 }
 
 export interface JWTPayload {
   id: string;
   email: string;
-  name: string;
-  subscription: string;
+  username: string;
+  role: UserRole;
+  status: UserStatus;
+  plan: UserPlan;
 }
 
 export interface ChatMessage {
@@ -42,21 +82,20 @@ export interface UserSettings {
     twitter?: {
       token: string;
     };
-    // Add more integrations as needed
   };
 }
 
 export interface MongoUser {
   _id: ObjectId;
+  username: string;
   name: string;
   email: string;
   password: string;
-  verified: boolean;
-  verificationCode?: string | null;
-  verificationExpires?: Date | null;
-  subscription: "FREE" | "PREMIUM";
-  stripeCustomerId?: string | null;
-  stripeSubscriptionId?: string | null;
+  role: UserRole;
+  status: UserStatus;
+  plan: UserPlan;
+  approvedAt?: Date;
+  approvedBy?: string;
   createdAt: Date;
   updatedAt: Date;
 }

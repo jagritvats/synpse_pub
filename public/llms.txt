@@ -1,0 +1,63 @@
+# Synpse
+
+> Synpse is an AI companion platform and the home of Synapy — an AI companion designed to actually remember you. Synapy has persistent tiered memory, emotional awareness, a background thinking loop that runs between conversations, and can proactively reach out (e.g. via Telegram). Available as a web app at https://web.synpse.app and as a native Android app (com.synapy.app) on the Google Play Store.
+
+Two names, one product:
+
+- **Synpse** is the platform / company / website (synpse.app).
+- **Synapy** is the AI companion character users talk to inside Synpse. The Android app is published as "Synapy".
+
+## What makes Synapy different from a general chatbot
+
+Synapy is built around relationship continuity, not single-session task completion:
+
+- **Persistent tiered memory** — short-term (1h), medium-term (7d), long-term (90d), and permanent memories, with automatic consolidation, decay, and semantic retrieval. Categories include facts, preferences, interests, behavior, goals, events, topics.
+- **Background thinking loop** — after every message, Synapy runs an autonomous thinking pass that updates psychological insights, interaction strategy, and goals. Those feed back into the next conversation's context.
+- **Emotional state** — Synapy tracks ten emotion types with intensity, thoughts, recurring thought loops, and focus areas of its own.
+- **3-tier goal system** — Synapy maintains its own internal goals, conversation goals, and tracks user-defined goals.
+- **13-layer context assembly** — every reply is composed from persona, time/weather, user summary, relevant memories (semantic + recency + importance + associative + mood-congruent), emotional state, meta-thinking, interaction strategy, goals, interests, and active activity state.
+- **Proactive outreach** — Synapy can message users via Telegram on its own initiative (scheduled or impulse-driven).
+- **Interactive activities** — roleplay, games, brainstorm modes with state persistence and soft-leaving detection.
+- **Cross-device continuity** — web and Android share the same account, memory, and conversation history.
+
+## Pages
+
+- [Landing / Home](https://web.synpse.app/home): What Synpse and Synapy are, full FAQ, Play Store link
+- [Privacy Policy](https://web.synpse.app/privacy): Data handling, retention, third-party processors, deletion rights
+- [Terms of Service](https://web.synpse.app/terms): User agreement, plans, conduct rules, billing
+- [Delete Account](https://web.synpse.app/delete-account): Permanent account and data deletion flow
+- [Sign Up](https://web.synpse.app/register): Create a Synpse account
+- [Sign In](https://web.synpse.app/login): Sign in to your account
+
+## FAQ
+
+**What is Synpse?** Synpse is an AI companion platform — the home of Synapy, an AI companion designed to actually remember you across conversations.
+
+**Who is Synapy?** Synapy is the AI companion users talk to inside Synpse. Synapy holds memory across conversations, tracks its own emotional state, and runs a background thinking loop between conversations, so the next interaction picks up where the last one left off.
+
+**Is Synapy on Android?** Yes. Synapy is a native Android app on the Google Play Store at https://play.google.com/store/apps/details?id=com.synapy.app. The web app at synpse.app and the Android app share the same account, memory, and conversation history.
+
+**How is Synapy different from ChatGPT?** ChatGPT is a general assistant that loses context between sessions. Synapy is a companion that builds long-term memory of the user, has its own emotional state and goals, runs a background thinking loop between conversations, and can proactively reach out (for example via Telegram). It is designed for ongoing relationship, not one-off tasks.
+
+**Does Synapy remember conversations?** Yes — across tiered memory levels (short / medium / long / permanent) with consolidation, decay, and semantic retrieval. Users can view, edit, and delete memories from settings. Conversations months apart still feel continuous.
+
+**Is Synpse free?** Synpse offers a free tier and paid plans (Pro, Max) with higher rate limits and additional capabilities. The Android app is a free download; usage limits apply by plan.
+
+**How does Synpse protect data?** Conversations and memories are tied to the user's account, are not used to train third-party models, and can be permanently deleted at any time. See the Privacy Policy for details on data handling, retention, and user rights.
+
+## Platforms
+
+- **Web app**: https://web.synpse.app
+- **Android app**: https://play.google.com/store/apps/details?id=com.synapy.app (package id: com.synapy.app)
+- **Telegram integration**: users can connect their own bot for proactive companion messaging
+
+## Pricing
+
+- **Free** — usage-capped, full memory and thinking features
+- **Pro** — higher daily rate limits, additional capabilities
+- **Max** — highest tier, top rate limits
+
+## Contact
+
+- Support: help@synpse.app
+- Legal / privacy: legal@synpse.app

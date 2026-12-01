@@ -1,37 +1,44 @@
-// import { Ollama } from "@langchain/ollama";
-// import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
-// import { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import {
   HumanMessage,
   AIMessage,
   SystemMessage,
+  BaseMessage,
 } from "@langchain/core/messages";
 import {
   ChatMessageModel,
   MessageRole,
   MessageStatus,
+  ImageAttachment,
 } from "../models/chat.model";
+import { imageStorageService } from "./image-storage.service";
 import { contextService } from "./context.service";
+import { deriveLayerDecisions } from "./context.service.layer-analyzer";
 import { memoryService, MemoryType, MemoryCategory } from "./memory.service";
-import { actionManager } from "./action-manager.service";
+import { memoryEncoderService, MemoryEncoderService } from "./memory-encoder.service";
+import { InteractionSignal } from "../models/procedural-pattern.model";
 import { companionThinkingService } from "./companion-thinking.service";
+import { planService } from "./plan.service";
 
 import { v4 as uuidv4 } from "uuid";
 import MessageModel from "../models/message.model";
-import { OpenAI } from "openai";
 import { chatSessionManager } from "./chat-session.service";
 import { sessionService } from "./session.service";
 import { ISession } from "../models/session.model";
 import { modelService, LLMProvider, AIParameters } from "./model.service";
-import { MESSAGE_TYPE_PROMPT } from "../constants/prompts";
+import { auditCallbackHandler } from "./ai-audit-callback.handler";
+
 import { IActivity } from "../models/activity.model";
-import { ActivityType } from "../models/activity.model";
-import {
-  IRoleplayState,
-  IGameState,
-  IBrainstormState,
-} from "../models/activity.model";
 import { modelEnum } from "../constants/models";
+import { tokenTrackingService } from "./token-tracking.service";
+import { TokenUsageFamily } from "../models/token-usage.model";
+import { userStateService } from "./user-state.service";
+import { getLocalHour, getLocalDayOfWeek } from "../utils/time-context";
+
+// Hard ceiling for any single AI provider call. Prevents the POST from
+// hanging indefinitely when the provider stalls (was the root cause of the
+// "message stuck" reports). Surfaces as a thrown error → controller's error
+// path emits an ERROR messageUpdate so the client shows a clear failure.
+const AI_CALL_TIMEOUT_MS = 90_000;
 
 // Simple logger class
 class Logger {
@@ -52,6 +59,30 @@ class Logger {
   }
 }
 
+export interface AIUsageTrackingContext {
+  family: TokenUsageFamily;
+  feature: string;
+  userId?: string;
+  sessionId?: string;
+  messageId?: string;
+  activityId?: string;
+  sourceService?: string;
+  /** UUID tying every LLM call within one user-message turn together. */
+  turnId?: string;
+  /** Parent trace ID when this call is a sub-call of another traced LLM call. */
+  parentTraceId?: string;
+  /** True when this call runs in an async tail (e.g., post-response thinking). */
+  async?: boolean;
+  /** Context-layer inclusion map captured from buildSystemPromptForAI. */
+  layerDecisions?: Array<{
+    name: string;
+    included: boolean;
+    tokens?: number;
+    reason?: string;
+  }>;
+  metadata?: Record<string, unknown>;
+}
+
 class AIService {
   private logger: Logger = new Logger();
   private userSettings: Map<string, AIParameters> = new Map();
@@ -59,15 +90,12 @@ class AIService {
   private historyTokenLimit: number = 1000;
 
   // --- Feature Flags ---
-  private enableActionProcessing: boolean = true;
-  private enableInsightExtraction: boolean = false;
+  private enableInsightExtraction: boolean =
+    process.env.ENABLE_INSIGHT_EXTRACTION !== "false";
   // --- End Feature Flags ---
 
   constructor() {
     this.logger.info("[AIService] Initialized.");
-    this.logger.info(
-      `Action Processing Enabled: ${this.enableActionProcessing}`
-    );
     this.logger.info(
       `Insight Extraction Enabled: ${this.enableInsightExtraction}`
     );
@@ -118,13 +146,22 @@ class AIService {
    * Delegates model retrieval to ModelService.
    */
   async generateResponse(
-    formattedMessages: Array<{ role: string; content: string }>,
+    formattedMessages: Array<{ role: string; content: string | any[] }>,
     parameters: AIParameters,
     systemPrompt?: string,
-    userId?: string
+    userId?: string,
+    onToken?: (token: string) => void,
+    sessionId?: string,
+    tracking?: AIUsageTrackingContext
   ): Promise<{
     text: string;
     provider: LLMProvider;
+    usage?: {
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      usageSource: "actual" | "estimated";
+    };
   }> {
     const provider =
       parameters.provider ||
@@ -140,112 +177,208 @@ class AIService {
     });
 
     try {
-      if (
-        effectiveParams.provider === LLMProvider.OLLAMA ||
-        effectiveParams.provider === LLMProvider.GOOGLE
-      ) {
-        const chatModel = modelService.getChatModel(effectiveParams);
+      const chatModel = modelService.getChatModel(effectiveParams);
 
-        const messages: (SystemMessage | HumanMessage | AIMessage)[] = [];
-        if (systemPrompt) {
-          messages.push(new SystemMessage(systemPrompt));
-          messages.push(new SystemMessage(MESSAGE_TYPE_PROMPT));
+      // Build LangChain message array — unified for all providers
+      const messages: BaseMessage[] = [];
+      if (systemPrompt) {
+        messages.push(new SystemMessage(systemPrompt));
+      }
+      for (const message of formattedMessages) {
+        if (message.role === "system" && systemPrompt) continue;
+        if (message.role === "user") {
+          // Supports both plain string and multimodal content arrays (image_url format)
+          messages.push(new HumanMessage({ content: message.content as any }));
+        } else if (message.role === "assistant") {
+          messages.push(new AIMessage(typeof message.content === "string" ? message.content : JSON.stringify(message.content)));
+        } else if (message.role === "system") {
+          messages.push(new SystemMessage(typeof message.content === "string" ? message.content : JSON.stringify(message.content)));
         }
-        for (const message of formattedMessages) {
-          if (message.role === "system" && systemPrompt) continue;
-          if (message.role === "user")
-            messages.push(new HumanMessage(message.content));
-          else if (message.role === "assistant")
-            messages.push(new AIMessage(message.content));
-          else if (message.role === "system")
-            messages.push(new SystemMessage(message.content));
-        }
+      }
 
-        this.logger.debug(
-          `[AIService] Sending ${messages.length} messages to ${effectiveParams.provider} model ${effectiveParams.model}:`,
-          JSON.stringify(
-            messages.map((m) => ({
-              role: m._getType(),
-              content:
-                typeof m.content === "string"
-                  ? m.content
-                  : JSON.stringify(m.content),
-            })),
-            null,
-            2
-          )
-        );
+      this.logger.debug(
+        `[AIService] Sending ${messages.length} messages to ${effectiveParams.provider} model ${effectiveParams.model}:`,
+        JSON.stringify(
+          messages.map((m) => ({
+            role: m._getType(),
+            content:
+              typeof m.content === "string"
+                ? m.content.slice(0, 200)
+                : "[multimodal content]",
+          })),
+          null,
+          2
+        )
+      );
 
-        const response = await chatModel.invoke(messages);
-        let responseText = "";
-        if (response) {
-          responseText = String(response.content || response);
-        } else {
-          this.logger.warn(
-            `[AIService] Received empty response from ${effectiveParams.provider} model.`
-          );
-          throw new Error(
-            `Empty response from ${effectiveParams.provider} model`
-          );
-        }
+      let responseText: string;
+      let usageMeta: any;
 
-        this.logger.debug(
-          `[AIService] Received ${effectiveParams.provider} response:`,
-          responseText.slice(0, 100) + "..."
-        );
-
-        return {
-          text: responseText,
-          provider: effectiveParams.provider,
-        };
-      } else if (
-        effectiveParams.provider === LLMProvider.OPENAI &&
-        modelService.isOpenAIEnabled()
-      ) {
-        const openaiClient = modelService.getOpenAIClient();
-        if (!openaiClient)
-          throw new Error("OpenAI client not available despite being enabled.");
-
-        const openAiMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] =
-          [];
-        if (systemPrompt)
-          openAiMessages.push({ role: "system", content: systemPrompt });
-        formattedMessages.forEach((msg) => {
-          if (msg.role === "user" || msg.role === "assistant") {
-            openAiMessages.push({ role: msg.role, content: msg.content });
-          }
-        });
-
-        this.logger.debug(
-          `[AIService] Sending ${openAiMessages.length} messages to OpenAI model ${effectiveParams.model}`
-        );
-
-        const completion = await openaiClient.chat.completions.create({
+      if (onToken) {
+        // Streaming path — yields tokens via callback
+        const auditMeta = {
+          userId,
+          sessionId,
+          source: tracking?.family || "chat",
+          feature: tracking?.feature || "chat-response",
           model: effectiveParams.model,
-          messages: openAiMessages,
-          temperature: effectiveParams.temperature,
-          max_tokens: effectiveParams.max_tokens,
-          top_p: effectiveParams.top_p,
-          frequency_penalty: effectiveParams.frequency_penalty,
-          presence_penalty: effectiveParams.presence_penalty,
-          stop: effectiveParams.stop_sequences,
-        });
-
-        const responseText = completion.choices[0]?.message?.content || "";
-        this.logger.debug(
-          "[AIService] Received OpenAI response:",
-          responseText.slice(0, 100) + "..."
+          provider: effectiveParams.provider,
+          messageId: (tracking as any)?.messageId,
+          sourceService: (tracking as any)?.sourceService,
+          turnId: (tracking as any)?.turnId,
+          parentTraceId: (tracking as any)?.parentTraceId,
+          async: (tracking as any)?.async,
+          layerDecisions: (tracking as any)?.layerDecisions,
+        };
+        const ac = new AbortController();
+        const timer = setTimeout(
+          () =>
+            ac.abort(
+              new Error(`AI call exceeded ${AI_CALL_TIMEOUT_MS}ms timeout`)
+            ),
+          AI_CALL_TIMEOUT_MS
         );
+        let fullText = "";
+        let lastChunk: any = null;
 
-        return {
-          text: responseText,
-          provider: LLMProvider.OPENAI,
+        try {
+          const stream = await chatModel.stream(messages, {
+            callbacks: [auditCallbackHandler],
+            metadata: auditMeta,
+            signal: ac.signal,
+          });
+          for await (const chunk of stream) {
+            const text = typeof chunk.content === "string" ? chunk.content : "";
+            if (text) {
+              fullText += text;
+              onToken(text);
+            }
+            lastChunk = chunk;
+          }
+        } catch (streamError) {
+          // On stream interruption, use whatever we accumulated. If the abort
+          // fired before any tokens arrived, propagate so the controller can
+          // surface a clean error to the client.
+          this.logger.warn(
+            `[AIService] Stream interrupted after ${fullText.length} chars: ${streamError}`
+          );
+          if (!fullText) throw streamError;
+        } finally {
+          clearTimeout(timer);
+        }
+
+        responseText = fullText;
+        usageMeta = lastChunk?.usage_metadata;
+      } else {
+        // Non-streaming path — single invoke
+        const auditMeta = {
+          userId,
+          sessionId,
+          source: tracking?.family || "chat",
+          feature: tracking?.feature || "chat-response",
+          model: effectiveParams.model,
+          provider: effectiveParams.provider,
+          messageId: (tracking as any)?.messageId,
+          sourceService: (tracking as any)?.sourceService,
+          turnId: (tracking as any)?.turnId,
+          parentTraceId: (tracking as any)?.parentTraceId,
+          async: (tracking as any)?.async,
+          layerDecisions: (tracking as any)?.layerDecisions,
+        };
+        const ac = new AbortController();
+        const timer = setTimeout(
+          () =>
+            ac.abort(
+              new Error(`AI call exceeded ${AI_CALL_TIMEOUT_MS}ms timeout`)
+            ),
+          AI_CALL_TIMEOUT_MS
+        );
+        let response: any;
+        try {
+          response = await chatModel.invoke(messages, {
+            callbacks: [auditCallbackHandler],
+            metadata: auditMeta,
+            signal: ac.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!response) {
+          throw new Error(`Empty response from ${effectiveParams.provider} model`);
+        }
+        responseText = String(response.content || "");
+        usageMeta = (response as any).usage_metadata;
+      }
+
+      this.logger.debug(
+        `[AIService] Received ${effectiveParams.provider} response:`,
+        responseText.slice(0, 100) + "..."
+      );
+
+      // Token tracking — v1 models return usage_metadata when available
+      let usage:
+        | {
+            promptTokens: number;
+            completionTokens: number;
+            totalTokens: number;
+            usageSource: "actual" | "estimated";
+          }
+        | undefined;
+      if (usageMeta && (usageMeta.input_tokens || usageMeta.output_tokens)) {
+        usage = {
+          promptTokens: usageMeta.input_tokens || 0,
+          completionTokens: usageMeta.output_tokens || 0,
+          totalTokens: usageMeta.total_tokens || (usageMeta.input_tokens || 0) + (usageMeta.output_tokens || 0),
+          usageSource: "actual",
         };
       } else {
-        throw new Error(
-          `Unsupported or disabled provider: ${effectiveParams.provider}`
+        const inputText = messages.map((m) => String(m.content)).join(" ");
+        const promptTokens = tokenTrackingService.estimateTokens(inputText);
+        const completionTokens = tokenTrackingService.estimateTokens(responseText);
+        usage = {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          usageSource: "estimated",
+        };
+      }
+
+      const usageTracking: AIUsageTrackingContext | undefined =
+        tracking || (userId ? {
+          family: "auxiliary",
+          feature: "generate-response",
+          userId,
+          sessionId,
+          sourceService: "AIService",
+        } : undefined);
+
+      if (usage && usageTracking?.userId) {
+        tokenTrackingService.recordUsageNonBlocking({
+          userId: usageTracking.userId,
+          sessionId: usageTracking.sessionId || sessionId,
+          messageId: usageTracking.messageId,
+          activityId: usageTracking.activityId,
+          model: effectiveParams.model,
+          provider: String(effectiveParams.provider),
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          family: usageTracking.family,
+          feature: usageTracking.feature,
+          usageSource: usage.usageSource,
+          sourceService: usageTracking.sourceService || "AIService",
+          metadata: usageTracking.metadata,
+        });
+      } else if (usageTracking && !usageTracking.userId) {
+        this.logger.warn(
+          `[AIService] Skipping token tracking for ${usageTracking.family}/${usageTracking.feature} because userId is missing`
         );
       }
+
+      return {
+        text: responseText,
+        provider: effectiveParams.provider!,
+        usage,
+      };
     } catch (error: any) {
       this.logger.error(
         `[AIService] Error generating AI response with ${effectiveParams.provider} (${effectiveParams.model}):`,
@@ -254,6 +387,8 @@ class AIService {
       throw error;
     }
   }
+
+  // _callOllamaVision removed — @langchain/ollama@1.x ChatOllama handles multimodal natively
 
   /**
    * Generate a response for auxiliary tasks like insight extraction or summarization.
@@ -268,10 +403,16 @@ class AIService {
       provider?: LLMProvider;
     } = {},
     systemPrompt?: string,
-    userId?: string // Optional userId for context or logging
+    userId?: string,
+    tracking?: AIUsageTrackingContext
   ): Promise<{
     text: string;
-    // We might not accurately track token usage here unless the model returns it
+    usage?: {
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      usageSource: "actual" | "estimated";
+    };
   }> {
     // Determine model and parameters
     const modelName = options.model || modelEnum.gemma3o4b; // Default small model for auxiliary tasks
@@ -287,80 +428,259 @@ class AIService {
     );
 
     try {
-      // Handle different providers appropriately
-      const provider =
-        auxParams.provider || modelService.getProviderFromModel(modelName);
+      // Unified path — all providers go through BaseChatModel.invoke()
+      const auxChatModel = modelService.getChatModel(auxParams);
+      const messages: BaseMessage[] = [
+        new SystemMessage(
+          systemPrompt ||
+            "You are a helpful assistant performing a specific text analysis task."
+        ),
+        new HumanMessage(prompt),
+      ];
+      const auditMeta = {
+        userId,
+        sessionId: tracking?.sessionId,
+        source: tracking?.family || "auxiliary",
+        feature: tracking?.feature || "auxiliary-response",
+        model: modelName,
+        provider: auxParams.provider,
+      };
+      const response = await auxChatModel.invoke(messages, { callbacks: [auditCallbackHandler], metadata: auditMeta });
+      const responseText = String(response.content || "");
+      const usageMeta = (response as any).usage_metadata;
 
-      let responseText = "";
+      let usage:
+        | {
+            promptTokens: number;
+            completionTokens: number;
+            totalTokens: number;
+            usageSource: "actual" | "estimated";
+          }
+        | undefined;
 
-      if (provider === LLMProvider.OPENAI && modelService.isOpenAIEnabled()) {
-        const openaiClient = modelService.getOpenAIClient()!;
-        const openAiMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] =
-          [];
-        if (systemPrompt)
-          openAiMessages.push({ role: "system", content: systemPrompt });
-        openAiMessages.push({ role: "user", content: prompt });
-
-        const completion = await openaiClient.chat.completions.create({
-          model: auxParams.model,
-          messages: openAiMessages,
-          temperature: auxParams.temperature,
-          max_tokens: auxParams.max_tokens,
-        });
-        responseText = completion.choices[0]?.message?.content || "";
-      } else if (
-        provider === LLMProvider.OLLAMA ||
-        provider === LLMProvider.GOOGLE
-      ) {
-        // Get model from ModelService for Langchain compatible models
-        const auxChatModel = modelService.getChatModel(auxParams);
-        const messages = [
-          new SystemMessage(
-            systemPrompt ||
-              "You are a helpful assistant performing a specific text analysis task."
-          ),
-          new HumanMessage(prompt),
-        ];
-        const response = await auxChatModel.invoke(messages);
-        responseText = String(response.content || response);
+      if (usageMeta && (usageMeta.input_tokens || usageMeta.output_tokens)) {
+        usage = {
+          promptTokens: usageMeta.input_tokens || 0,
+          completionTokens: usageMeta.output_tokens || 0,
+          totalTokens:
+            usageMeta.total_tokens ||
+            (usageMeta.input_tokens || 0) + (usageMeta.output_tokens || 0),
+          usageSource: "actual",
+        };
       } else {
-        throw new Error(
-          `Unsupported provider ${provider} for auxiliary response.`
+        const promptTokens = tokenTrackingService.estimateTokens(
+          `${systemPrompt || ""} ${prompt}`.trim()
+        );
+        const completionTokens = tokenTrackingService.estimateTokens(responseText);
+        usage = {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          usageSource: "estimated",
+        };
+      }
+
+      const usageTracking = tracking || {
+        family: "auxiliary" as const,
+        feature: "auxiliary-response",
+        userId,
+        sourceService: "AIService",
+      };
+
+      if (usage && usageTracking.userId) {
+        tokenTrackingService.recordUsageNonBlocking({
+          userId: usageTracking.userId,
+          sessionId: usageTracking.sessionId,
+          messageId: usageTracking.messageId,
+          activityId: usageTracking.activityId,
+          model: modelName,
+          provider: String(auxParams.provider || modelService.getProviderFromModel(modelName)),
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          family: usageTracking.family,
+          feature: usageTracking.feature,
+          usageSource: usage.usageSource,
+          sourceService: usageTracking.sourceService || "AIService",
+          metadata: usageTracking.metadata,
+        });
+      } else if (tracking && !usageTracking.userId) {
+        this.logger.warn(
+          `[AIService] Skipping token tracking for ${usageTracking.family}/${usageTracking.feature} because userId is missing`
         );
       }
 
       this.logger.info(
         `[AIService] Auxiliary response generated (${responseText.length} chars).`
       );
-      return { text: responseText };
+      return { text: responseText, usage };
     } catch (error) {
       this.logger.error(
         `[AIService] Error generating auxiliary response with ${modelName}:`,
         error
       );
-      return { text: "[Error generating auxiliary response]" }; // Return error indicator
+      return { text: "[Error generating auxiliary response]" };
     }
   }
 
-  // Define default parameters for insight extraction
-  private defaultInsightParams: {
+  /**
+   * Transcribe an audio recording to text using Gemini (the only configured
+   * provider that accepts audio input). Used for voice-note journal entries.
+   *
+   * Unlike generateAuxiliaryResponse, this builds a multimodal HumanMessage
+   * with an inline audio "media" block. Throws on failure (no API key, model
+   * error) so callers can mark the note as failed while still keeping the audio.
+   */
+  public async transcribeAudio(
+    audioBase64: string,
+    mimeType: string,
+    userId?: string,
+    tracking?: AIUsageTrackingContext
+  ): Promise<{ text: string; usage?: any }> {
+    if (!process.env.GOOGLE_API_KEY) {
+      throw new Error(
+        "Audio transcription requires GOOGLE_API_KEY (Gemini)."
+      );
+    }
+
+    const modelName = modelEnum.transcription;
+    const chatModel = modelService.getChatModel({
+      model: modelName,
+      provider: LLMProvider.GOOGLE,
+      temperature: 0,
+    });
+
+    const messages: BaseMessage[] = [
+      new SystemMessage(
+        "You are a precise speech-to-text transcriber. Output only the spoken words, verbatim, with natural punctuation. No commentary, no timestamps, no speaker labels."
+      ),
+      new HumanMessage({
+        content: [
+          {
+            type: "text",
+            text: "Transcribe this audio recording.",
+          },
+          // LangChain `media` block for inline base64 audio (Gemini).
+          { type: "media", mimeType, data: audioBase64 } as any,
+        ],
+      }),
+    ];
+
+    const auditMeta = {
+      userId,
+      sessionId: tracking?.sessionId,
+      source: tracking?.family || "auxiliary",
+      feature: tracking?.feature || "audio-transcription",
+      model: modelName,
+      provider: LLMProvider.GOOGLE,
+    };
+
+    const response = await chatModel.invoke(messages, {
+      callbacks: [auditCallbackHandler],
+      metadata: auditMeta,
+    });
+    const text = String(response.content || "").trim();
+    const usageMeta = (response as any).usage_metadata;
+
+    let usage:
+      | { promptTokens: number; completionTokens: number; totalTokens: number; usageSource: "actual" | "estimated" }
+      | undefined;
+    if (usageMeta && (usageMeta.input_tokens || usageMeta.output_tokens)) {
+      usage = {
+        promptTokens: usageMeta.input_tokens || 0,
+        completionTokens: usageMeta.output_tokens || 0,
+        totalTokens:
+          usageMeta.total_tokens ||
+          (usageMeta.input_tokens || 0) + (usageMeta.output_tokens || 0),
+        usageSource: "actual",
+      };
+    }
+
+    const usageTracking = tracking || {
+      family: "auxiliary" as const,
+      feature: "audio-transcription",
+      userId,
+      sourceService: "AIService",
+    };
+    if (usage && usageTracking.userId) {
+      tokenTrackingService.recordUsageNonBlocking({
+        userId: usageTracking.userId,
+        sessionId: usageTracking.sessionId,
+        model: modelName,
+        provider: String(LLMProvider.GOOGLE),
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        family: usageTracking.family,
+        feature: usageTracking.feature,
+        usageSource: usage.usageSource,
+        sourceService: usageTracking.sourceService || "AIService",
+        metadata: usageTracking.metadata,
+      });
+    }
+
+    this.logger.info(
+      `[AIService] Transcribed audio (${mimeType}) → ${text.length} chars.`
+    );
+    return { text, usage };
+  }
+
+  /**
+   * Get the best available model for insight extraction.
+   * Prefers local Ollama (free) with Gemini fallback.
+   */
+  private getInsightModelParams(): {
     model: string;
     temperature: number;
     max_tokens: number;
-  } = {
-    model: modelEnum.gemma3o4b, // Default model for insights
-    temperature: 0.4,
-    max_tokens: 200,
-  };
+    provider?: LLMProvider;
+  } {
+    // Uses the same model as all auxiliary tasks — controlled by AI_PROVIDER env var
+    return {
+      model: modelEnum.gemma3o4b,
+      temperature: 0.3,
+      max_tokens: 500,
+    };
+  }
 
   /**
-   * Extracts insights from AI response text and stores them in memory.
+   * Map insight type string to MemoryCategory enum.
+   */
+  private mapInsightCategory(type: string): MemoryCategory {
+    const map: Record<string, MemoryCategory> = {
+      FACT: MemoryCategory.FACT,
+      PREFERENCE: MemoryCategory.PREFERENCE,
+      INTEREST: MemoryCategory.INTEREST,
+      BEHAVIOR: MemoryCategory.BEHAVIOR,
+      GOAL: MemoryCategory.GOAL,
+    };
+    return map[type?.toUpperCase()] || MemoryCategory.FACT;
+  }
+
+  /**
+   * Map insight duration string to MemoryType enum.
+   */
+  private mapInsightDuration(duration: string): MemoryType {
+    const map: Record<string, MemoryType> = {
+      SHORT_TERM: MemoryType.SHORT_TERM,
+      MEDIUM_TERM: MemoryType.MEDIUM_TERM,
+      LONG_TERM: MemoryType.LONG_TERM,
+      PERMANENT: MemoryType.PERMANENT,
+    };
+    return map[duration?.toUpperCase()] || MemoryType.MEDIUM_TERM;
+  }
+
+  /**
+   * Extracts insights from both user message and AI response, classifies them,
+   * and stores as memories with deduplication.
    */
   private async _extractAndStoreInsights(
     userId: string,
+    userMessageText: string,
     responseText: string,
-    parameters: AIParameters, // Original request parameters (e.g., for metadata)
-    activityId?: string // Optional activity ID
+    parameters: AIParameters,
+    activityId?: string,
+    recentMessages: Array<{ role: string; content: string }> = [],
+    turnId?: string,
+    sessionId?: string
   ): Promise<void> {
     if (!this.enableInsightExtraction) {
       this.logger.debug("Insight extraction disabled, skipping.");
@@ -368,82 +688,172 @@ class AIService {
     }
     this.logger.debug(`Extracting insights for user ${userId}...`);
 
-    // 1. Construct the prompt for insight extraction
-    const insightPrompt = `
-Extract key insights, facts, or preferences about the user OR stated by the user from the following text segment:
---- TEXT START ---
-${responseText}
---- TEXT END ---
+    // Build conversation context: include recent history for pattern recognition
+    let conversationBlock = "";
+    if (recentMessages.length > 0) {
+      // Include last 10 messages for context, truncate each to avoid prompt bloat
+      const recentSlice = recentMessages.slice(-10);
+      conversationBlock = recentSlice
+        .map((m) => `${m.role.toUpperCase()}: ${m.content.substring(0, 300)}`)
+        .join("\n");
+    } else {
+      conversationBlock = `USER: ${userMessageText}\nAI: ${responseText}`;
+    }
 
-Format each distinct insight as a separate line. Focus on information that would be useful to remember for future interactions (e.g., preferences, facts about the user, important statements made by the user). Do not extract questions asked by the user. If no clear insights are found, respond ONLY with "No insights found."
-Insights:`;
+    const insightPrompt = `Extract key insights about the user from this conversation. Focus ONLY on durable, reusable knowledge:
+- Personal facts (job, relationships, location, life events)
+- Stable preferences and opinions
+- Recurring interests or hobbies
+- Behavioral patterns (how they communicate, what they avoid)
+- Goals they're working toward
+
+Do NOT extract: greetings, questions, transient mood, what they said in this specific message, timestamps, or anything only relevant right now.
+
+--- CONVERSATION ---
+${conversationBlock}
+--- END ---
+
+Respond ONLY with a valid JSON array (no markdown, no explanation). Each element must have:
+- "text": the insight (string, 15-120 chars, written as a reusable fact)
+- "type": one of FACT, PREFERENCE, INTEREST, BEHAVIOR, GOAL
+- "importance": 1-10 (10 = critical life fact like job/family, 1 = trivial)
+- "duration": one of SHORT_TERM, MEDIUM_TERM, LONG_TERM, PERMANENT
+
+If no durable insights found, respond with: []
+
+Example: [{"text": "Works as a software engineer at a startup", "type": "FACT", "importance": 8, "duration": "PERMANENT"}]`;
 
     try {
-      // 2. Call the auxiliary generation function with default insight parameters
+      const insightParams = this.getInsightModelParams();
       const insightApiResponse = await this.generateAuxiliaryResponse(
         insightPrompt,
-        this.defaultInsightParams, // Use the defined defaults
-        "You are an expert AI assistant specialized in identifying key user facts and preferences from text. Respond ONLY with the extracted insights or 'No insights found.'.", // Specific system prompt
-        userId
+        insightParams,
+        "You are a precise insight extraction system. You ONLY output valid JSON arrays. No markdown, no explanation, no code fences.",
+        userId,
+        {
+          family: "auxiliary",
+          feature: "insight-extraction",
+          userId,
+          sessionId,
+          sourceService: "AIService",
+          turnId,
+          async: true,
+        }
       );
 
-      const rawInsightsText = insightApiResponse.text;
-
-      // 3. Parse and filter insights
-      if (
-        !rawInsightsText ||
-        rawInsightsText === "[Error generating auxiliary response]"
-      ) {
-        this.logger.warn(
-          `Insight generation failed or returned error for user ${userId}.`
-        );
+      const rawText = insightApiResponse.text;
+      if (!rawText || rawText === "[Error generating auxiliary response]") {
+        this.logger.warn(`Insight generation failed for user ${userId}.`);
         return;
       }
 
-      const insights = rawInsightsText
-        .split("\n")
-        .map((line) => line.trim().replace(/^- /, ""))
-        .filter(
-          (line) =>
-            line &&
-            line.toLowerCase() !== "no insights found." &&
-            line.length > 10 // Slightly longer minimum length for insights
-        );
+      // Parse structured insights (JSON), fall back to line-by-line
+      let insights: Array<{
+        text: string;
+        type: string;
+        importance: number;
+        duration: string;
+      }> = [];
 
-      // 4. Store each valid insight as a memory
-      if (insights.length > 0) {
-        this.logger.info(
-          `Found ${insights.length} potential insights for user ${userId}.`
-        );
-        for (const insight of insights) {
-          // TODO: Make memory parameters configurable (type, importance, category)
-          await memoryService.addMemory(
-            userId,
-            insight,
-            MemoryType.MEDIUM_TERM,
-            "ai-generated", // Source identifier
-            {
-              source: "response-analysis",
-              modelUsedForInsight: this.defaultInsightParams.model,
-              originalResponseModel: parameters.model,
-              ...(activityId && { activityId }),
-            }, // Metadata
-            7, // Importance score (configurable)
-            MemoryCategory.FACT // Category (configurable)
+      try {
+        // Strip markdown code fences if present
+        const cleaned = rawText.replace(/```json?\s*/g, "").replace(/```/g, "").trim();
+        const parsed = JSON.parse(cleaned);
+        if (Array.isArray(parsed)) {
+          insights = parsed.filter(
+            (i: any) =>
+              i.text &&
+              typeof i.text === "string" &&
+              i.text.length >= 15 &&
+              i.text.length <= 150 &&
+              i.importance >= 3 // Skip trivial insights
           );
         }
-        this.logger.info(
-          `[AIService] Stored ${insights.length} insights as memories for user ${userId}.`
-        );
-      } else {
-        this.logger.debug(`No insights found in response for user ${userId}.`);
+      } catch {
+        // Fallback: parse as line-separated text
+        this.logger.debug("JSON parsing failed, falling back to line parsing");
+        const lines = rawText
+          .split("\n")
+          .map((line) => line.trim().replace(/^- /, ""))
+          .filter(
+            (line) =>
+              line &&
+              line.toLowerCase() !== "no insights found." &&
+              line.length > 10
+          );
+        insights = lines.map((line) => ({
+          text: line,
+          type: "FACT",
+          importance: 7,
+          duration: "MEDIUM_TERM",
+        }));
       }
+
+      if (insights.length === 0) {
+        this.logger.debug(`No insights found for user ${userId}.`);
+        return;
+      }
+
+      this.logger.info(
+        `Found ${insights.length} insights for user ${userId}.`
+      );
+
+      // Store with dedup
+      let stored = 0;
+      let skipped = 0;
+
+      for (const insight of insights) {
+        // Dedup: check if a very similar memory already exists
+        try {
+          const { mongoVectorDbService } = await import("./mongo-vector-db.service");
+          const similar = await mongoVectorDbService.searchSimilar(
+            userId,
+            insight.text,
+            "memory",
+            1
+          );
+          if (similar.length > 0 && similar[0].score > 0.85) {
+            this.logger.debug(
+              `Skipping duplicate insight (score=${similar[0].score.toFixed(2)}): "${insight.text.slice(0, 50)}..."`
+            );
+            skipped++;
+            continue;
+          }
+        } catch {
+          // If dedup check fails, store anyway
+        }
+
+        // Fetch companion emotion for tagging
+        const emotionalTags = await this._getCompanionEmotionalTag(userId);
+        const companionEmotion = emotionalTags.length > 0
+          ? { emotion: emotionalTags[0].emotion, intensity: emotionalTags[0].intensity }
+          : undefined;
+
+        // Route through MemoryEncoderService
+        await memoryEncoderService.encodeInsight(
+          userId,
+          {
+            text: insight.text,
+            type: insight.type,
+            importance: insight.importance || 7,
+            duration: insight.duration || "LONG_TERM",
+          },
+          {
+            activityId,
+            companionEmotion,
+          }
+        );
+        stored++;
+      }
+
+      this.logger.info(
+        `[AIService] Stored ${stored} insights, skipped ${skipped} duplicates for user ${userId}.`
+      );
     } catch (insightError) {
       this.logger.error(
-        `[AIService] Error during insight extraction/storage for user ${userId}:`,
+        `[AIService] Error during insight extraction for user ${userId}:`,
         insightError
       );
-      // Don't re-throw, just log the error
     }
   }
 
@@ -458,11 +868,15 @@ Insights:`;
     sessionId: string,
     messageText: string, // Keep receiving the raw text for context/memory
     clientMessageId?: string, // ID of the already added user message
-    activeActivity?: IActivity | null // Pass the active activity
+    activeActivity?: IActivity | null, // Pass the active activity
+    attachments?: ImageAttachment[],
+    onPhase?: (phase: string) => void,
+    onStreamStart?: (messageId: string) => void,
+    onToken?: (token: string) => void,
+    folderContext?: { folderId: string; name: string; description: string; isIsolated: boolean } | null,
+    turnId?: string
   ): Promise<{
-    // Removed userMessage from return type
     assistantMessage: ChatMessageModel;
-    actionResults?: any;
   }> {
     this.logger.info(
       `AI Processing for session ${sessionId}, user ${userId}. User msg ID: ${clientMessageId}`
@@ -487,8 +901,8 @@ Insights:`;
     let aiResponseContent: string;
     let responseProvider: LLMProvider;
     let assistantMessageStatus = MessageStatus.PROCESSING;
-    let actionResults: Record<string, any> = {};
     let aiError: Error | null = null;
+    const assistantMessageId = uuidv4();
 
     const parameters = this.getParameters(userId);
 
@@ -524,50 +938,19 @@ Insights:`;
         userId,
         undefined,
         memoryQuery,
-        activeActivity
+        activeActivity,
+        folderContext
       );
-
-      // Enhance system prompt if an activity is active
-      if (activeActivity) {
-        systemPrompt += `\n\n## Current Activity: ${activeActivity.name} (${activeActivity.type})\n`;
-        if (activeActivity.goal) {
-          systemPrompt += `Activity Goal: ${activeActivity.goal}\n`;
-        }
-        // Include relevant state details based on type
-        if (activeActivity.type === ActivityType.ROLEPLAY) {
-          const rpState = activeActivity.state.data as IRoleplayState;
-          systemPrompt +=
-            await contextService._formatRoleplayStateForPrompt(rpState);
-          // Add more details like characters, setting, plot if needed
-        } else if (activeActivity.type === ActivityType.GAME) {
-          const gameState = activeActivity.state.data as IGameState;
-          systemPrompt += `Game State (${gameState.gameType}): Current Player: ${gameState.currentPlayer}. Winner: ${gameState.winner || "None"}. Board/Score/etc. (details in context).\n`;
-        } else if (activeActivity.type === ActivityType.BRAINSTORM) {
-          const bsState = activeActivity.state.data as IBrainstormState;
-          systemPrompt += `Brainstorm State: Topic: ${bsState.topic}. Phase: ${bsState.phase}. Ideas generated: ${bsState.ideas?.length || 0}.\n`;
-        }
-        systemPrompt += `Focus your response on continuing the activity unless the user clearly indicates otherwise.\n`;
-
-        // Try to get latest thinking record for this session to include in activity prompt
-        try {
-          const thinkingInfo =
-            await companionThinkingService.getSessionCacheInfo(sessionId);
-          if (thinkingInfo && thinkingInfo.insight) {
-            systemPrompt += `\n## Your current thinking about the user:\n`;
-            systemPrompt += `Analysis: ${thinkingInfo.insight.analysis}\n`;
-            systemPrompt += `Subconscious: ${thinkingInfo.insight.subconscious}\n`;
-            systemPrompt += `Strategy: ${thinkingInfo.strategy}\n`;
-
-            this.logger.debug(
-              `Added thinking record info to activity prompt for session ${sessionId}`
-            );
-          }
-        } catch (err) {
-          this.logger.warn(
-            `Failed to add thinking record to activity prompt: ${err}`
-          );
-        }
+      let layerDecisions: ReturnType<typeof deriveLayerDecisions> = [];
+      try {
+        layerDecisions = deriveLayerDecisions(systemPrompt);
+      } catch (e: any) {
+        this.logger.warn(`Layer analyzer failed: ${e?.message || e}`);
       }
+
+      // Activity context (header, goals, state, thinking) is already injected by
+      // buildSystemPromptForAI via context.service.ts (lines 1751-1798 for activity state,
+      // lines 1569-1607 for thinking/strategy). No duplicate injection needed here.
 
       // Format history for the model
       const formattedHistory = contextService.formatMessageHistory(
@@ -575,13 +958,92 @@ Insights:`;
         this.historyTokenLimit
       );
 
-      // Generate the AI response
-      const aiResult = await this.generateResponse(
-        formattedHistory,
-        parameters,
-        systemPrompt,
-        userId
-      );
+      // Patch the last user message with reply context (messageText may include
+      // a [User replying to ...] prefix injected by EnhancedChatService)
+      const lastUserIdx = formattedHistory.map(m => m.role).lastIndexOf("user");
+      if (lastUserIdx >= 0 && messageText !== formattedHistory[lastUserIdx].content) {
+        formattedHistory[lastUserIdx] = { ...formattedHistory[lastUserIdx], content: messageText };
+      }
+
+      // Emit SSE phase: AI generation starting
+      onPhase?.("composing");
+
+      // Emit streamStart so client can upgrade PENDING placeholder to real message ID
+      // Must fire unconditionally (not gated on onToken) so vision requests also resolve the placeholder
+      onStreamStart?.(assistantMessageId);
+
+      // If attachments present, route to vision-capable model
+      let aiResult: { text: string; provider: LLMProvider; usage?: any };
+
+      if (attachments && attachments.length > 0) {
+        this.logger.info(`[AIService] Processing ${attachments.length} image attachment(s) for vision`);
+
+        const visionModel = modelEnum.vision;
+        const visionProvider = modelService.getProviderFromModel(visionModel);
+        this.logger.info(`[AIService] Using vision model: ${visionModel} (${visionProvider})`);
+
+        // Build multimodal content for the last user message — works for all providers via LangChain v1
+        const visionParams = { ...parameters, model: visionModel, provider: visionProvider };
+        const lastUserIdx = formattedHistory.map(m => m.role).lastIndexOf("user");
+        const finalHistory: Array<{ role: string; content: string | any[] }> = [...formattedHistory];
+
+        if (lastUserIdx >= 0) {
+          const multimodalContent: any[] = [
+            { type: "text", text: formattedHistory[lastUserIdx].content }
+          ];
+          for (const attachment of attachments) {
+            try {
+              const base64DataUri = await imageStorageService.getImageAsBase64(attachment.url);
+              multimodalContent.push({
+                type: "image_url",
+                image_url: { url: base64DataUri },
+              });
+            } catch (err) {
+              this.logger.warn(`[AIService] Failed to load image ${attachment.id}: ${err}`);
+            }
+          }
+          finalHistory[lastUserIdx] = { role: "user", content: multimodalContent };
+        }
+
+        aiResult = await this.generateResponse(
+          finalHistory,
+          visionParams,
+          systemPrompt,
+          userId,
+          undefined,
+          sessionId,
+          {
+            family: "chat",
+            feature: "chat-response",
+            userId,
+            sessionId,
+            messageId: assistantMessageId,
+            sourceService: "AIService",
+            turnId,
+            layerDecisions,
+          }
+        );
+      } else {
+        // Normal text-only flow — stream if callback provided
+        aiResult = await this.generateResponse(
+          formattedHistory,
+          parameters,
+          systemPrompt,
+          userId,
+          onToken,
+          sessionId,
+          {
+            family: "chat",
+            feature: "chat-response",
+            userId,
+            sessionId,
+            messageId: assistantMessageId,
+            sourceService: "AIService",
+            turnId,
+            layerDecisions,
+          }
+        );
+      }
       const endTime = Date.now();
       this.logger.info(
         `AI response generated in ${endTime - startTime}ms using ${aiResult.provider}.`
@@ -591,16 +1053,6 @@ Insights:`;
       responseProvider = aiResult.provider;
       assistantMessageStatus = MessageStatus.COMPLETED;
 
-      // Process suggested actions if needed
-      if (this.enableActionProcessing) {
-        // Action processing might need activity context too, but ActionManager doesn't support it yet.
-        // For now, keep it based on user text.
-        actionResults = await this._processSuggestedActions(
-          userId,
-          messageText,
-          parameters
-        );
-      }
     } catch (error: any) {
       this.logger.error("Error during AI processing pipeline:", error);
       aiError = error;
@@ -619,7 +1071,7 @@ Insights:`;
         ? aiResponseContent
         : "Sorry, I couldn't generate a valid response.";
     const assistantMessage = new ChatMessageModel({
-      id: uuidv4(), // Generate new ID for assistant message
+      id: assistantMessageId,
       sessionId,
       role: MessageRole.ASSISTANT,
       content: finalAssistantContent,
@@ -628,10 +1080,10 @@ Insights:`;
         provider: responseProvider,
         error: aiError ? true : undefined,
         errorMessage: aiError ? aiError.message : undefined,
-        ...(Object.keys(actionResults).length > 0 && { actionResults }),
         userMessageId: clientMessageId, // Link back to the user message if ID was provided
       },
       timestamp: new Date().toISOString(),
+      folderId: folderContext?.folderId ?? null,
     });
 
     // Add the assistant message to memory here (if completed)
@@ -640,7 +1092,8 @@ Insights:`;
         userId,
         sessionId,
         assistantMessage,
-        activeActivity
+        activeActivity,
+        folderContext?.folderId
       );
     }
 
@@ -656,50 +1109,50 @@ Insights:`;
         content: msg.content,
       }));
 
-      // Instead of setTimeout, use an IIFE to ensure it's run
-      (async () => {
+      // Run thinking processes in the background
+      setTimeout(async () => {
         try {
-          // Log the start of companion thinking
-          this.logger.info(
-            `Starting companion thinking for user ${userId}, session ${sessionId}, message ${clientMessageId || "unknown"}`
-          );
-
-          // First attempt to process and inject thinking
-          const thinkingResult = await companionThinkingService.processThinking(
-            userId,
-            sessionId,
-            messageText,
-            clientMessageId,
-            formattedHistoryForThinking
-          );
-
-          this.logger.debug(
-            `Companion thinking process result: ${thinkingResult ? "succeeded" : "skipped/failed"} for user ${userId}, session ${sessionId}`
-          );
-
-          // Explicitly inject the latest thinking into context even if processing didn't happen
-          // This helps when thinking was processed in a previous message but not injected
-          if (!thinkingResult) {
-            this.logger.info(
-              "Attempting to inject previous thinking since processing was skipped"
-            );
-            await companionThinkingService.injectLatestThinking(
+          // The background thinking loop (3+ LLM calls per run) is its own
+          // plan add-on; signal collection + insight extraction below still
+          // run for every plan that can chat.
+          if (await planService.userHasFeature(userId, "thinking")) {
+            await companionThinkingService.processThinking(
               userId,
-              sessionId
+              sessionId,
+              messageText,
+              clientMessageId,
+              formattedHistoryForThinking,
+              activeActivity,
+              turnId
+            );
+
+            this.logger.debug(
+              `Async companion thinking completed for user ${userId}, session ${sessionId}`
             );
           }
 
-          this.logger.debug(
-            `Async companion thinking completed for user ${userId}, session ${sessionId}`
+          // Collect interaction signal for procedural pattern detection
+          this._collectInteractionSignal(
+            userId,
+            sessionId,
+            messageText,
+            assistantMessage,
+            session
+          ).catch((err) =>
+            this.logger.debug(`Signal collection failed: ${err}`)
           );
 
           // Process insights extraction asynchronously too
           if (this.enableInsightExtraction) {
             await this._extractAndStoreInsights(
               userId,
+              messageText,
               assistantMessage.content,
               parameters,
-              activeActivity?.id
+              activeActivity?.id,
+              formattedHistoryForThinking,
+              turnId,
+              sessionId
             );
             this.logger.debug(
               `Async insight extraction completed for user ${userId}`
@@ -709,26 +1162,13 @@ Insights:`;
           this.logger.error(
             `Error in async companion thinking processing: ${err}`
           );
-          // Even if thinking fails, try to inject any previous thinking
-          try {
-            await companionThinkingService.injectLatestThinking(
-              userId,
-              sessionId
-            );
-          } catch (injectErr) {
-            this.logger.error(
-              `Failed to inject previous thinking: ${injectErr}`
-            );
-          }
         }
-      })();
+      }, 0);
     }
 
     // Return ONLY the assistant message
     return {
       assistantMessage,
-      actionResults:
-        Object.keys(actionResults).length > 0 ? actionResults : undefined,
     };
   }
 
@@ -769,12 +1209,13 @@ Insights:`;
       });
   }
 
-  // Helper to add message to memory (async, non-blocking)
+  // Helper to add message to memory via MemoryEncoderService (async, non-blocking)
   private addMessageToMemory(
     userId: string,
     sessionId: string,
     message: ChatMessageModel,
-    activeActivity?: IActivity | null // Add activeActivity parameter
+    activeActivity?: IActivity | null,
+    folderId?: string | null
   ) {
     if (
       !message ||
@@ -797,43 +1238,75 @@ Insights:`;
       return;
     }
 
-    let importance = 1;
-    if (message.role === MessageRole.USER && message.content.includes("?")) {
-      importance = 2;
-    } else if (
-      message.role === MessageRole.ASSISTANT &&
-      this.messageContainsInsight(message.content)
-    ) {
-      importance = 5;
-    } else if (
-      message.role === MessageRole.ASSISTANT &&
-      message.status === MessageStatus.ERROR
-    ) {
-      importance = 0;
+    // Selective assistant message encoding — only store meaningful companion statements
+    if ((message.role as string) === MessageRole.ASSISTANT) {
+      const assistantDepth = MemoryEncoderService.classifyAssistantDepth(message.content);
+      if (assistantDepth === "shallow") {
+        this.logger.debug(
+          `[AIService] Skipping shallow assistant message ${message.id}`
+        );
+        return;
+      }
+      this.logger.debug(
+        `[AIService] Encoding ${assistantDepth} assistant message ${message.id} as companion self-memory`
+      );
+      // Fall through to encode — encodeMessage will handle role-specific logic
     }
 
-    const memoryText = `${message.role}: ${message.content}`;
+    // Build dialogue context — what the other party said (for conversation pairing)
+    let dialogueContext: string | undefined;
+    try {
+      const session = chatSessionManager.getSession(sessionId);
+      const history = session?.chatHistory || [];
+      if ((message.role as string) === MessageRole.USER) {
+        // Find what companion said BEFORE this user message
+        for (let i = history.length - 1; i >= 0; i--) {
+          if (history[i].role === "assistant" && history[i].id !== message.id) {
+            dialogueContext = history[i].content.substring(0, 150);
+            break;
+          }
+        }
+      } else if ((message.role as string) === MessageRole.ASSISTANT) {
+        // Find the user message this responds to
+        for (let i = history.length - 1; i >= 0; i--) {
+          if (history[i].role === "user") {
+            dialogueContext = history[i].content.substring(0, 150);
+            break;
+          }
+        }
+      }
+    } catch {
+      // Non-critical
+    }
 
-    memoryService
-      .addMemory(
-        userId,
-        memoryText,
-        MemoryType.SHORT_TERM,
-        `chat:${sessionId}`,
-        {
-          messageId: message.id,
-          role: message.role,
-          timestamp: message.timestamp || new Date().toISOString(),
-          provider: message.metadata?.provider, // Include provider if available
-          // Conditionally add activityId if activeActivity exists
-          ...(activeActivity?.id && { activityId: activeActivity.id }),
-        },
-        importance,
-        MemoryCategory.CONVERSATION
-      )
+    // Route through MemoryEncoderService for depth-of-processing classification
+    this._getCompanionEmotionalTag(userId)
+      .then((emotionalTags) => {
+        const companionEmotion = emotionalTags.length > 0
+          ? { emotion: emotionalTags[0].emotion, intensity: emotionalTags[0].intensity }
+          : undefined;
+
+        return memoryEncoderService.encodeMessage(
+          userId,
+          {
+            role: message.role,
+            content: message.content,
+            id: message.id,
+          },
+          sessionId,
+          {
+            companionEmotion,
+            dialogueContext,
+            activeActivity: activeActivity
+              ? { id: activeActivity.id, type: activeActivity.type, name: activeActivity.name }
+              : undefined,
+            folderId: folderId ?? undefined,
+          }
+        );
+      })
       .then(() => {
         this.logger.debug(
-          `Added message ${message.id} to memory (importance: ${importance}).`
+          `Added message ${message.id} to memory via encoder.`
         );
       })
       .catch((err) => {
@@ -842,6 +1315,36 @@ Insights:`;
           err
         );
       });
+  }
+
+  /**
+   * Fetch the companion's current emotional state as an IEmotionalTag array.
+   * Best-effort: returns empty array on failure.
+   */
+  private async _getCompanionEmotionalTag(
+    userId: string
+  ): Promise<Array<{ emotion: string; intensity: number; source: "companion"; encodedAt: Date }>> {
+    try {
+      const { companionStateService } = await import(
+        "./companion-state.service"
+      );
+      const state = await companionStateService.getOrCreateCompanionState(
+        userId
+      );
+      if (state?.currentEmotion?.emotion) {
+        return [
+          {
+            emotion: state.currentEmotion.emotion,
+            intensity: state.currentEmotion.intensity || 5,
+            source: "companion" as const,
+            encodedAt: new Date(),
+          },
+        ];
+      }
+    } catch {
+      // Best-effort; don't block memory creation
+    }
+    return [];
   }
 
   /**
@@ -896,41 +1399,184 @@ Insights:`;
     );
   }
 
-  // --- Private Helper Methods ---
+  // -----------------------------------------------------------------------
+  // Interaction signal collection (Phase 6 — procedural pattern detection)
+  // -----------------------------------------------------------------------
 
-  private async _processSuggestedActions(
+  private async _collectInteractionSignal(
     userId: string,
-    responseText: string,
-    parameters: AIParameters
-  ): Promise<Record<string, any>> {
-    if (!this.enableActionProcessing) {
-      this.logger.debug("Action processing disabled, skipping.");
-      return {};
-    }
-    this.logger.debug(`Processing actions for user ${userId}...`);
-    try {
-      const executionResult = await actionManager.executeTopSuggestedAction(
-        userId,
-        responseText
-      );
+    sessionId: string,
+    messageText: string,
+    assistantMessage: any,
+    session: any
+  ): Promise<void> {
+    const now = new Date();
+    const userTimezone = await userStateService.getUserTimezone(userId);
+    const history = session?.chatHistory || [];
 
-      if (executionResult !== null) {
-        return { executionResult };
-      } else {
-        this.logger.debug(
-          `No high-confidence action was executed for response.`
-        );
+    // Compute response latency: time between previous assistant msg and this user msg
+    let userResponseLatencyMs: number | null = null;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const msg = history[i];
+      if (msg.role === "assistant" && msg.id !== assistantMessage.id) {
+        userResponseLatencyMs =
+          now.getTime() - new Date(msg.timestamp).getTime();
+        break;
       }
-    } catch (error) {
-      this.logger.error(
-        `[AIService] Error during action processing via ActionManager:`,
-        error
-      );
     }
-    return {};
+
+    // Encoding depth via static heuristic (no memory creation)
+    const encodingDepth = MemoryEncoderService.classifyMessageDepth(
+      messageText,
+      "user"
+    );
+
+    // Quick sentiment from keywords
+    const sentiment = this._quickSentiment(messageText);
+
+    // Topics from thinking cache (if available)
+    let topicsDiscussed: string[] = [];
+    try {
+      const thinkingRecord = await (
+        await import("./companion-thinking.service")
+      ).companionThinkingService.getRecentThinkingRecord(sessionId);
+      if (thinkingRecord?.topics) {
+        topicsDiscussed = thinkingRecord.topics;
+      }
+    } catch {
+      // Non-critical
+    }
+
+    // Emotional tags from message content
+    const emotionalTags: Array<{ emotion: string; intensity: number }> = [];
+    const emotionPatterns: Array<[RegExp, string, number]> = [
+      [/\b(happy|excited|great|amazing|awesome)\b/i, "happy", 6],
+      [/\b(sad|down|depressed|miserable)\b/i, "sad", 6],
+      [/\b(angry|furious|pissed|mad)\b/i, "angry", 7],
+      [/\b(anxious|worried|nervous|stressed)\b/i, "anxious", 6],
+      [/\b(frustrated|annoyed|irritated)\b/i, "frustrated", 5],
+      [/\b(tired|exhausted|drained)\b/i, "tired", 4],
+    ];
+    for (const [re, emotion, intensity] of emotionPatterns) {
+      if (re.test(messageText)) {
+        emotionalTags.push({ emotion, intensity });
+      }
+    }
+
+    // Check if first message of day
+    let isFirstMessageOfDay = true;
+    try {
+      const lastSignal = await InteractionSignal.findOne({ userId })
+        .sort({ timestamp: -1 })
+        .lean();
+      if (lastSignal) {
+        const hoursSince =
+          (now.getTime() - new Date(lastSignal.timestamp).getTime()) /
+          (1000 * 60 * 60);
+        isFirstMessageOfDay = hoursSince > 8;
+      }
+    } catch {
+      // Non-critical
+    }
+
+    // Engagement score
+    const engagementScore = this._computeEngagementScore(
+      messageText,
+      assistantMessage.content?.length || 0,
+      userResponseLatencyMs,
+      encodingDepth
+    );
+
+    await new InteractionSignal({
+      userId,
+      sessionId,
+      timestamp: now,
+      userMessageLength: messageText.length,
+      assistantMessageLength: assistantMessage.content?.length || 0,
+      userResponseLatencyMs,
+      encodingDepth,
+      sentiment,
+      topicsDiscussed,
+      emotionalTags,
+      hourOfDay: getLocalHour(now, userTimezone),
+      dayOfWeek: getLocalDayOfWeek(now, userTimezone),
+      isFirstMessageOfDay,
+      conversationTurnNumber: Math.floor(history.length / 2),
+      engagementScore,
+    }).save();
   }
 
-  // --- End Private Helper Methods ---
+  private _quickSentiment(
+    text: string
+  ): "positive" | "negative" | "neutral" {
+    const lower = text.toLowerCase();
+    const negatives = [
+      "sad",
+      "frustrated",
+      "angry",
+      "stressed",
+      "tired",
+      "ugh",
+      "hate",
+      "annoyed",
+      "worried",
+      "anxious",
+    ];
+    const positives = [
+      "happy",
+      "excited",
+      "great",
+      "awesome",
+      "love",
+      "amazing",
+      "thanks",
+      "perfect",
+      "haha",
+      "lol",
+    ];
+    const negCount = negatives.filter((w) => lower.includes(w)).length;
+    const posCount = positives.filter((w) => lower.includes(w)).length;
+    if (negCount > posCount) return "negative";
+    if (posCount > negCount) return "positive";
+    return "neutral";
+  }
+
+  private _computeEngagementScore(
+    messageText: string,
+    assistantLength: number,
+    _latencyMs: number | null,
+    depth: "shallow" | "moderate" | "deep"
+  ): number {
+    let score = 0.5;
+
+    // Positive signals
+    if (depth === "deep") score += 0.15;
+    if (depth === "moderate") score += 0.05;
+    if (
+      /\b(yeah|exactly|omg yes|so true|right|for real|totally|100%|yesss|fr fr|real)\b/i.test(
+        messageText
+      )
+    )
+      score += 0.15;
+    if (messageText.length > 100) score += 0.1;
+
+    // Negative signals (weighted heavier)
+    if (messageText.length < 15 && assistantLength > 200) score -= 0.2;
+    if (
+      /\b(no[,.]|that's not|you don't understand|not what i (meant|said)|actually[,.])\b/i.test(
+        messageText
+      )
+    )
+      score -= 0.25;
+    if (
+      /\b(ugh|whatever|nvm|forget it|i'm done|never ?mind|sigh|ffs|bruh)\b/i.test(
+        messageText
+      )
+    )
+      score -= 0.3;
+
+    return Math.max(0, Math.min(1, score));
+  }
 }
 
 export const aiService = new AIService();

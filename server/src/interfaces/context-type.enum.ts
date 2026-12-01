@@ -64,4 +64,9 @@ export enum ContextType {
    * AI meta-thinking about the user and its own goals
    */
   AI_THINKING = "ai_thinking",
+
+  /**
+   * Result of an on-demand memory introspection (focused sub-agentic recall)
+   */
+  INTROSPECTION = "introspection",
 }

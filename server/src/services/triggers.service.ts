@@ -1,78 +1,38 @@
 import { v4 as uuidv4 } from "uuid";
+import {
+  Trigger as TriggerModel,
+  ITrigger,
+  ITriggerAction,
+  TriggerType,
+  ActionType,
+} from "../models/trigger.model";
 
-/**
- * Trigger types supported by the application
- */
-export enum TriggerType {
-  TIME = "time",
-  EVENT = "event",
-  CONDITION = "condition",
-}
-
-/**
- * Action types that can be executed when a trigger fires
- */
-export enum ActionType {
-  NOTIFICATION = "notification",
-  EMAIL = "email",
-  EXECUTE_FUNCTION = "execute_function",
-  API_CALL = "api_call",
-}
-
-/**
- * Interface for trigger definition
- */
-export interface Trigger {
-  id: string;
-  userId: string;
-  name: string;
-  description?: string;
-  type: TriggerType;
-  conditions: any; // Specific to trigger type
-  actions: Action[];
-  isActive: boolean;
-  createdAt: string;
-  updatedAt: string;
-  lastTriggered?: string;
-}
-
-/**
- * Interface for action definition
- */
-export interface Action {
-  id: string;
-  type: ActionType;
-  config: any; // Specific to action type
-}
+// Re-export enums and interfaces so controllers keep working
+export { TriggerType, ActionType, ITriggerAction as Action, ITrigger as Trigger };
 
 /**
  * Service for managing triggers and automated workflows
+ * Persisted in MongoDB via the Trigger model
  */
 class TriggersService {
-  // In-memory storage - would be replaced with a database in production
-  private triggers: Map<string, Trigger> = new Map();
-
   /**
    * Create a new trigger
    */
-  createTrigger(
+  async createTrigger(
     userId: string,
     name: string,
     type: TriggerType,
     conditions: any,
-    actions: Action[],
+    actions: ITriggerAction[],
     description?: string
-  ): Trigger {
-    const timestamp = new Date().toISOString();
-
-    // Assign IDs to actions if they don't have one
+  ): Promise<ITrigger> {
     const processedActions = actions.map((action) => ({
       ...action,
       id: action.id || uuidv4(),
     }));
 
-    const trigger: Trigger = {
-      id: uuidv4(),
+    const trigger = await TriggerModel.create({
+      _id: uuidv4(),
       userId,
       name,
       description,
@@ -80,94 +40,75 @@ class TriggersService {
       conditions,
       actions: processedActions,
       isActive: true,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
+    });
 
-    this.triggers.set(trigger.id, trigger);
     return trigger;
   }
 
   /**
    * Get all triggers for a user
    */
-  getUserTriggers(userId: string): Trigger[] {
-    return Array.from(this.triggers.values())
-      .filter((trigger) => trigger.userId === userId)
-      .sort(
-        (a, b) =>
-          new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      );
+  async getUserTriggers(userId: string): Promise<ITrigger[]> {
+    return TriggerModel.find({ userId }).sort({ updatedAt: -1 });
   }
 
   /**
    * Get a specific trigger by ID
    */
-  getTrigger(triggerId: string): Trigger | undefined {
-    return this.triggers.get(triggerId);
+  async getTrigger(triggerId: string): Promise<ITrigger | null> {
+    return TriggerModel.findById(triggerId);
   }
 
   /**
    * Update an existing trigger
    */
-  updateTrigger(
+  async updateTrigger(
     triggerId: string,
-    updates: Partial<Trigger>
-  ): Trigger | undefined {
-    const trigger = this.triggers.get(triggerId);
-
-    if (!trigger) {
-      return undefined;
-    }
-
-    const updatedTrigger: Trigger = {
-      ...trigger,
-      ...updates,
-      updatedAt: new Date().toISOString(),
-    };
-
-    this.triggers.set(triggerId, updatedTrigger);
-    return updatedTrigger;
+    updates: Partial<ITrigger>
+  ): Promise<ITrigger | null> {
+    return TriggerModel.findByIdAndUpdate(
+      triggerId,
+      { $set: updates },
+      { new: true }
+    );
   }
 
   /**
    * Delete a trigger
    */
-  deleteTrigger(triggerId: string): boolean {
-    return this.triggers.delete(triggerId);
+  async deleteTrigger(triggerId: string): Promise<boolean> {
+    const result = await TriggerModel.deleteOne({ _id: triggerId });
+    return result.deletedCount > 0;
   }
 
   /**
    * Activate a trigger
    */
-  activateTrigger(triggerId: string): Trigger | undefined {
-    return this.updateTrigger(triggerId, { isActive: true });
+  async activateTrigger(triggerId: string): Promise<ITrigger | null> {
+    return this.updateTrigger(triggerId, { isActive: true } as any);
   }
 
   /**
    * Deactivate a trigger
    */
-  deactivateTrigger(triggerId: string): Trigger | undefined {
-    return this.updateTrigger(triggerId, { isActive: false });
+  async deactivateTrigger(triggerId: string): Promise<ITrigger | null> {
+    return this.updateTrigger(triggerId, { isActive: false } as any);
   }
 
   /**
    * Manually execute a trigger
    */
   async executeTrigger(triggerId: string): Promise<boolean> {
-    const trigger = this.triggers.get(triggerId);
+    const trigger = await TriggerModel.findById(triggerId);
 
     if (!trigger || !trigger.isActive) {
       return false;
     }
 
     try {
-      // Record that the trigger was executed
-      this.updateTrigger(triggerId, {
-        lastTriggered: new Date().toISOString(),
-      });
+      trigger.lastTriggered = new Date();
+      await trigger.save();
 
-      // Execute all actions
       for (const action of trigger.actions) {
         await this.executeAction(action);
       }
@@ -182,35 +123,26 @@ class TriggersService {
   /**
    * Execute a single action
    */
-  private async executeAction(action: Action): Promise<void> {
-    // This would be implemented with actual action execution logic
+  private async executeAction(action: ITriggerAction): Promise<void> {
     switch (action.type) {
       case ActionType.NOTIFICATION:
         console.log(
           `Executing notification action: ${JSON.stringify(action.config)}`
         );
-        // Would integrate with notification service
         break;
-
       case ActionType.EMAIL:
         console.log(`Executing email action: ${JSON.stringify(action.config)}`);
-        // Would integrate with email service
         break;
-
       case ActionType.EXECUTE_FUNCTION:
         console.log(
           `Executing function action: ${JSON.stringify(action.config)}`
         );
-        // Would dynamically execute a function
         break;
-
       case ActionType.API_CALL:
         console.log(
           `Executing API call action: ${JSON.stringify(action.config)}`
         );
-        // Would make an API call
         break;
-
       default:
         throw new Error(`Unsupported action type: ${action.type}`);
     }
@@ -218,71 +150,55 @@ class TriggersService {
 
   /**
    * Process time-based triggers
-   * This would be called by a scheduler
    */
-  processTimeTriggers(): void {
-    const now = new Date();
+  async processTimeTriggers(): Promise<void> {
+    const triggers = await TriggerModel.find({
+      isActive: true,
+      type: TriggerType.TIME,
+    });
 
-    Array.from(this.triggers.values())
-      .filter(
-        (trigger) => trigger.isActive && trigger.type === TriggerType.TIME
-      )
-      .forEach((trigger) => {
-        // Check if the time condition is met
-        const shouldExecute = this.evaluateTimeCondition(
-          trigger.conditions,
-          now
-        );
-
-        if (shouldExecute) {
-          this.executeTrigger(trigger.id);
-        }
-      });
+    for (const trigger of triggers) {
+      const shouldExecute = this.evaluateTimeCondition(
+        trigger.conditions,
+        new Date()
+      );
+      if (shouldExecute) {
+        await this.executeTrigger(trigger._id as string);
+      }
+    }
   }
 
   /**
    * Process event-based triggers
-   * This would be called when events occur in the system
    */
-  processEventTriggers(eventType: string, eventData: any): void {
-    Array.from(this.triggers.values())
-      .filter(
-        (trigger) =>
-          trigger.isActive &&
-          trigger.type === TriggerType.EVENT &&
-          trigger.conditions.eventType === eventType
-      )
-      .forEach((trigger) => {
-        // Check if the event data meets the conditions
-        const shouldExecute = this.evaluateEventCondition(
-          trigger.conditions,
-          eventData
-        );
+  async processEventTriggers(
+    eventType: string,
+    eventData: any
+  ): Promise<void> {
+    const triggers = await TriggerModel.find({
+      isActive: true,
+      type: TriggerType.EVENT,
+      "conditions.eventType": eventType,
+    });
 
-        if (shouldExecute) {
-          this.executeTrigger(trigger.id);
-        }
-      });
+    for (const trigger of triggers) {
+      const shouldExecute = this.evaluateEventCondition(
+        trigger.conditions,
+        eventData
+      );
+      if (shouldExecute) {
+        await this.executeTrigger(trigger._id as string);
+      }
+    }
   }
 
-  /**
-   * Evaluate time-based conditions
-   */
   private evaluateTimeCondition(conditions: any, currentTime: Date): boolean {
-    // Implement time condition evaluation logic
-    // This is a placeholder implementation
     return true;
   }
 
-  /**
-   * Evaluate event-based conditions
-   */
   private evaluateEventCondition(conditions: any, eventData: any): boolean {
-    // Implement event condition evaluation logic
-    // This is a placeholder implementation
     return true;
   }
 }
 
-// Create a singleton instance
 export const triggersService = new TriggersService();

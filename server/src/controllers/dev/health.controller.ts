@@ -1,4 +1,6 @@
 import { Router, Request, Response } from "express";
+import { eventBus } from "../../events";
+
 const router = Router();
 
 /**
@@ -13,6 +15,11 @@ router.get("/", (req: Request, res: Response) => {
     uptime: process.uptime(),
     memoryUsage: process.memoryUsage(),
     environment: process.env.NODE_ENV || "development",
+    kafka: {
+      status: eventBus.getStatus(),
+      mode: eventBus.getMode(),
+      bufferedEvents: eventBus.getBufferSize(),
+    },
   };
 
   res.json(healthStatus);

@@ -1,4 +1,5 @@
-import { aiService, AIParameters, LLMProvider } from "../services/ai.service";
+import { aiService } from "../services/ai.service";
+import { AIParameters, LLMProvider } from "../services/model.service";
 import axios from "axios";
 
 // Mock axios

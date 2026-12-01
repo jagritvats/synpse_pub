@@ -6,14 +6,6 @@ import { loggerFactory } from "../utils/logger.service";
 const logger = loggerFactory.getLogger("ActionLogRoutes");
 const router = Router();
 
-// Extended request type with authenticated user
-interface AuthRequest extends Request {
-  user: {
-    id: string;
-    [key: string]: any;
-  };
-}
-
 /**
  * @route GET /api/action-logs/session/:sessionId
  * @description Get action logs for a session
@@ -22,7 +14,7 @@ interface AuthRequest extends Request {
 router.get(
   "/session/:sessionId",
   authMiddleware,
-  async (req: AuthRequest, res: Response) => {
+  async (req: Request, res: Response) => {
     try {
       const { sessionId } = req.params;
       const userId = req.user.id;
@@ -65,7 +57,7 @@ router.get(
 router.get(
   "/message/:messageId",
   authMiddleware,
-  async (req: AuthRequest, res: Response) => {
+  async (req: Request, res: Response) => {
     try {
       const { messageId } = req.params;
       const userId = req.user.id;
@@ -94,7 +86,7 @@ router.get(
  * @description Get action logs for the authenticated user
  * @access Private
  */
-router.get("/user", authMiddleware, async (req: AuthRequest, res: Response) => {
+router.get("/user", authMiddleware, async (req: Request, res: Response) => {
   try {
     const userId = req.user.id;
 

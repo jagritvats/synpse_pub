@@ -10,28 +10,36 @@ import { toast } from "@/hooks/use-toast"
 import { Skeleton } from "@/components/ui/skeleton"
 
 export default function SessionsPage() {
-  const { user, isLoading: isAuthLoading } = useAuth()
+  const { user, isAuthenticated, isApproved, isLoading: isAuthLoading } = useAuth()
   const router = useRouter()
   const [threads, setThreads] = useState<Thread[]>([])
   const [isLoading, setIsLoading] = useState<boolean>(true)
 
+  useEffect(() => {
+    if (!isAuthLoading && !isAuthenticated) {
+      router.push('/login');
+    } else if (!isAuthLoading && isAuthenticated && !isApproved) {
+      router.push('/pending-approval');
+    }
+  }, [isAuthLoading, isAuthenticated, isApproved, router]);
+
   // Fetch threads when auth state is ready
   useEffect(() => {
-    if (!isAuthLoading) {
+    if (!isAuthLoading && isApproved) {
       const fetchInitialData = async () => {
         console.log(`Sessions Page: Fetching threads... (User: ${user?.id || 'anonymous'})`)
         setIsLoading(true)
         try {
-          const fetchedThreads = await chatApi.fetchThreads()
+          const result = await chatApi.fetchThreads()
           // Filter out any global session potentially returned by API
-          const manageableThreads = fetchedThreads.filter(t => !t.sessionId.startsWith('global-'))
+          const manageableThreads = result.threads.filter(t => !t.sessionId.startsWith('global-'))
           
           // Create synthetic global thread object
           const globalThread: Thread = {
-            id: `global-${user._id}`,
-            sessionId: `global-${user._id}`,
+            id: `global-${user!.id}`,
+            sessionId: `global-${user!.id}`,
             title: "Global",
-            userId: user._id,
+            userId: user!.id,
             status: 'active',
             lastActive: new Date(), // Use current time or fetch from backend if available
             messages: [], // Cannot display message count easily
@@ -70,8 +78,8 @@ export default function SessionsPage() {
       console.error("Sessions Page: Failed to update thread status:", error)
       toast({ title: "Error", description: "Could not update session status.", variant: "destructive" })
       // Revert state on error?
-      const fetchedThreads = await chatApi.fetchThreads()
-      const manageableThreads = fetchedThreads.filter(t => !t.sessionId.startsWith('global-'))
+      const result = await chatApi.fetchThreads()
+      const manageableThreads = result.threads.filter(t => !t.sessionId.startsWith('global-'))
       setThreads(manageableThreads) // Or revert more specifically
     }
   }, [])
@@ -101,7 +109,7 @@ export default function SessionsPage() {
   return (
     <div className="flex flex-col h-screen bg-[#FFFDF7]">
       <AppHeader />
-      <div className="flex-1 overflow-y-auto p-4">
+      <div className="flex-1 overflow-y-auto p-2 sm:p-4">
         {isAuthLoading || isLoading ? (
           <div className="space-y-4">
              <Skeleton className="h-10 w-full" />

@@ -10,15 +10,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { AlertCircle, CheckCircle, Loader2, RefreshCw, Check, X, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
-import { fetchUserIntegrations, updateUserIntegrations, fetchIntegration, updateIntegration, testNotionConnection, getNotionPages } from "@/lib/integrations-api"
-import { IIntegration } from "@/../server/src/models/user-state.model" // Adjust path if needed
+import { fetchUserIntegrations, updateUserIntegrations, fetchIntegration, updateIntegration, testNotionConnection, getNotionPages, testTelegramConnection } from "@/lib/integrations-api"
+import { IIntegration } from "@/types/shared"
 
 // Define known integration types for UI rendering
 const KNOWN_INTEGRATIONS = [
   { 
     platform: "notion", 
     name: "Notion", 
-    description: "Connect Synapse to your Notion workspace to access and update your notes.",
+    description: "Connect Synpse to your Notion workspace to access and update your notes.",
     fields: [
       { key: "token", label: "API Token", type: "password", required: true },
       { key: "pageId", label: "Root Page ID", type: "text", required: false }
@@ -36,16 +36,30 @@ const KNOWN_INTEGRATIONS = [
     ],
     testable: false
   },
-  { 
-    platform: "twitter", 
-    name: "Twitter / X", 
-    description: "Connect to your Twitter account to monitor and analyze your social media presence.",
+  ...(process.env.NEXT_PUBLIC_ENABLE_TWITTER === "true"
+    ? [
+        {
+          platform: "twitter",
+          name: "Twitter / X",
+          description: "Connect to your Twitter account to monitor and analyze your social media presence.",
+          fields: [
+            { key: "token", label: "API Token", type: "password", required: true },
+            { key: "apiKey", label: "API Key", type: "password", required: true }
+          ],
+          testable: false,
+          documentationUrl: "https://developer.twitter.com/en/docs"
+        }
+      ]
+    : []),
+  {
+    platform: "telegram",
+    name: "Telegram Bot",
+    description: "Connect your own Telegram bot to chat with Synapy from Telegram. Create a bot via @BotFather first.",
     fields: [
-      { key: "token", label: "API Token", type: "password", required: true },
-      { key: "apiKey", label: "API Key", type: "password", required: true }
+      { key: "token", label: "Bot Token", type: "password", required: true }
     ],
-    testable: false,
-    documentationUrl: "https://developer.twitter.com/en/docs"
+    testable: true,
+    documentationUrl: "https://core.telegram.org/bots#botfather"
   }
 ]
 
@@ -224,6 +238,37 @@ export function IntegrationsCombined() {
             )
           )
         }
+      } else if (platform === "telegram") {
+        const credentials = integration.credentials
+        if (!credentials.token) {
+          toast.error("Missing bot token for Telegram integration")
+          return
+        }
+
+        const result = await testTelegramConnection({ token: credentials.token })
+
+        setTestResults({
+          platform,
+          success: result.success,
+          message: result.message,
+          workspaceName: result.botUsername ? `@${result.botUsername}` : undefined,
+        })
+
+        if (result.success && result.botUsername) {
+          setIntegrations(prev =>
+            prev.map(i =>
+              i.platform === platform
+                ? {
+                    ...i,
+                    metadata: {
+                      ...(i.metadata || {}),
+                      botUsername: result.botUsername,
+                    },
+                  }
+                : i
+            )
+          )
+        }
       } else {
         // Handle other platforms as they are implemented
         toast.info(`Testing for ${platform} is not yet implemented`)
@@ -293,7 +338,7 @@ export function IntegrationsCombined() {
       <Card>
         <CardHeader>
           <CardTitle>Integrations</CardTitle>
-          <CardDescription>Connect Synapse to other services.</CardDescription>
+          <CardDescription>Connect Synpse to other services.</CardDescription>
         </CardHeader>
         <CardContent className="flex justify-center py-8">
           <Loader2 className="h-8 w-8 animate-spin text-amber-500" />
@@ -307,7 +352,7 @@ export function IntegrationsCombined() {
       <Card>
         <CardHeader>
           <CardTitle>Integrations</CardTitle>
-          <CardDescription>Connect Synapse to other services.</CardDescription>
+          <CardDescription>Connect Synpse to other services.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <p className="text-red-500 text-sm">{error}</p>
@@ -329,7 +374,7 @@ export function IntegrationsCombined() {
       <CardHeader>
         <CardTitle className="text-xl font-semibold text-gray-800">Integrations</CardTitle>
         <CardDescription className="text-gray-600">
-          Connect Synapse to other services to enhance its capabilities.
+          Connect Synpse to other services to enhance its capabilities.
         </CardDescription>
       </CardHeader>
 

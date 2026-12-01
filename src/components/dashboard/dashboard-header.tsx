@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation"
 import type { User } from "@/lib/types"
 import { Button } from "@/components/ui/button"
 import { useToast } from "@/hooks/use-toast"
+import { apiClient } from "@/lib/api-client"
+import { clearStoredAuthToken } from "@/lib/offline-queue"
 import { LogOut, Settings, UserIcon } from "lucide-react"
 import {
   DropdownMenu,
@@ -24,13 +26,16 @@ export function DashboardHeader({ user }: DashboardHeaderProps) {
 
   const handleLogout = async () => {
     try {
-      const response = await fetch("/api/auth/logout", {
+      await apiClient("/auth/logout", {
         method: "POST",
+        body: { clientType: "web" },
+        includeAuth: false,
       })
 
-      if (!response.ok) {
-        throw new Error("Failed to logout")
-      }
+      localStorage.removeItem("authToken")
+      localStorage.removeItem("userData")
+      document.cookie = "authToken=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"
+      clearStoredAuthToken().catch(() => {})
 
       toast({
         title: "Logged out",
@@ -51,7 +56,7 @@ export function DashboardHeader({ user }: DashboardHeaderProps) {
   return (
     <header className="px-4 lg:px-6 h-16 flex items-center border-b">
       <Link href="/dashboard" className="flex items-center">
-        <span className="text-xl font-bold">Synapse</span>
+        <span className="text-xl font-bold">Synpse</span>
       </Link>
       <nav className="ml-auto flex gap-4 sm:gap-6">
         <Link href="/dashboard" className="text-sm font-medium hover:underline underline-offset-4">

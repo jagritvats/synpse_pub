@@ -1,13 +1,69 @@
-import { Request, Response, Router } from "express";import { mongoVectorDbService } from "../services/mongo-vector-db.service"; // Assuming service path
-// Removed express import as Router is used directly
+import { Request, Response, Router } from "express";
+
+import { IVectorDocument } from "../models/vector-document.model";
+import { mongoVectorDbService } from "../services/mongo-vector-db.service";
 
 const router = Router();
 
 class VectorDbController {
+  private getAuthenticatedUserId(req: Request, res: Response): string | null {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized" });
+      return null;
+    }
+
+    return userId;
+  }
+
+  private verifyUserAccess(req: Request, res: Response): string | null {
+    const authenticatedUserId = this.getAuthenticatedUserId(req, res);
+    if (!authenticatedUserId) {
+      return null;
+    }
+
+    if (req.params.userId !== authenticatedUserId) {
+      res.status(403).json({ error: "Forbidden" });
+      return null;
+    }
+
+    return authenticatedUserId;
+  }
+
+  private async verifyDocumentOwnership(
+    req: Request,
+    res: Response
+  ): Promise<IVectorDocument | null> {
+    const authenticatedUserId = this.getAuthenticatedUserId(req, res);
+    if (!authenticatedUserId) {
+      return null;
+    }
+
+    const { documentId } = req.params;
+    const document = await mongoVectorDbService.getDocument(documentId);
+
+    if (!document) {
+      res.status(404).json({ error: "Document not found" });
+      return null;
+    }
+
+    if (document.userId !== authenticatedUserId) {
+      res.status(403).json({ error: "Forbidden" });
+      return null;
+    }
+
+    return document;
+  }
+
   // POST /:userId/documents
   async addDocument(req: Request, res: Response): Promise<void> {
     try {
-      const { userId } = req.params;
+      const userId = this.verifyUserAccess(req, res);
+      if (!userId) {
+        return;
+      }
+
       const { text, type, sourceId, metadata } = req.body;
 
       if (!text || !type) {
@@ -37,7 +93,11 @@ class VectorDbController {
   // GET /:userId/search
   async searchSimilar(req: Request, res: Response): Promise<void> {
     try {
-      const { userId } = req.params;
+      const userId = this.verifyUserAccess(req, res);
+      if (!userId) {
+        return;
+      }
+
       const { query, type } = req.query;
       const limit = parseInt(req.query.limit as string) || 5;
 
@@ -67,12 +127,11 @@ class VectorDbController {
   // GET /documents/:documentId
   async getDocument(req: Request, res: Response): Promise<void> {
     try {
-      const { documentId } = req.params;
-      const document = await mongoVectorDbService.getDocument(documentId);
+      const document = await this.verifyDocumentOwnership(req, res);
       if (!document) {
-        res.status(404).json({ error: "Document not found" });
         return;
       }
+
       res.json(document);
     } catch (error) {
       console.error("Error getting document from vector DB:", error);
@@ -88,7 +147,11 @@ class VectorDbController {
   // PUT /documents/:documentId
   async updateDocument(req: Request, res: Response): Promise<void> {
     try {
-      const { documentId } = req.params;
+      const existingDocument = await this.verifyDocumentOwnership(req, res);
+      if (!existingDocument) {
+        return;
+      }
+
       const { text, metadata } = req.body;
 
       if (!text && !metadata) {
@@ -98,10 +161,13 @@ class VectorDbController {
         return;
       }
 
-      const document = await mongoVectorDbService.updateDocument(documentId, {
-        text,
-        metadata,
-      });
+      const document = await mongoVectorDbService.updateDocument(
+        existingDocument.id,
+        {
+          text,
+          metadata,
+        }
+      );
       if (!document) {
         res.status(404).json({ error: "Document not found" });
         return;
@@ -121,8 +187,12 @@ class VectorDbController {
   // DELETE /documents/:documentId
   async deleteDocument(req: Request, res: Response): Promise<void> {
     try {
-      const { documentId } = req.params;
-      const success = await mongoVectorDbService.deleteDocument(documentId);
+      const document = await this.verifyDocumentOwnership(req, res);
+      if (!document) {
+        return;
+      }
+
+      const success = await mongoVectorDbService.deleteDocument(document.id);
       if (!success) {
         res
           .status(404)
@@ -144,7 +214,11 @@ class VectorDbController {
   // DELETE /:userId/documents
   async deleteUserDocuments(req: Request, res: Response): Promise<void> {
     try {
-      const { userId } = req.params;
+      const userId = this.verifyUserAccess(req, res);
+      if (!userId) {
+        return;
+      }
+
       const { type } = req.query;
       const deletedCount = await mongoVectorDbService.deleteUserDocuments(
         userId,
@@ -165,7 +239,11 @@ class VectorDbController {
   // GET /:userId/count
   async countUserDocuments(req: Request, res: Response): Promise<void> {
     try {
-      const { userId } = req.params;
+      const userId = this.verifyUserAccess(req, res);
+      if (!userId) {
+        return;
+      }
+
       const { type } = req.query;
       const count = await mongoVectorDbService.countUserDocuments(
         userId,
@@ -186,7 +264,7 @@ class VectorDbController {
 
 const controller = new VectorDbController();
 
-// Define routes
+// Auth applied at mount level in index.ts
 router.post("/:userId/documents", controller.addDocument.bind(controller));
 router.get("/:userId/search", controller.searchSimilar.bind(controller));
 router.get("/documents/:documentId", controller.getDocument.bind(controller));

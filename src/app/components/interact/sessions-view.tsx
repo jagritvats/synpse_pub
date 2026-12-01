@@ -3,36 +3,48 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { ArrowLeft, PlusCircle, Copy, Edit2, Star, Archive, Search, Clock, MessageSquare, Globe } from 'lucide-react';
-import { Thread, SessionStatus } from '@/types/types';
+import { ArrowLeft, PlusCircle, Copy, Edit2, Star, Archive, Search, Clock, MessageSquare, Globe, Folder as FolderIcon, Watch } from 'lucide-react';
+import { Thread, SessionStatus, Folder } from '@/types/types';
 import { toast } from "@/hooks/use-toast";
 import NewSessionDialog from './NewSessionDialog';
 
 interface SessionsViewProps {
   threads: Thread[];
+  folders?: Folder[];
   onUpdateThread: (thread: Thread) => void;
   onCreateThread: (title: string) => void;
   onSelectThread: (id: string) => void;
   onBack: () => void;
+  hasMoreThreads?: boolean;
+  isLoadingMoreThreads?: boolean;
+  onLoadMoreThreads?: () => void;
 }
 
 export default function SessionsView({
   threads,
+  folders = [],
   onUpdateThread,
   onCreateThread,
   onSelectThread,
   onBack,
+  hasMoreThreads = false,
+  isLoadingMoreThreads = false,
+  onLoadMoreThreads,
 }: SessionsViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [importSessionId, setImportSessionId] = useState('');
   const [filter, setFilter] = useState<'all' | SessionStatus>('all');
+  const [folderFilter, setFolderFilter] = useState<string | null>(null);
   const [isNewSessionDialogOpen, setIsNewSessionDialogOpen] = useState(false);
 
   const filteredThreads = threads.filter(thread => {
     const matchesSearch = thread.title.toLowerCase().includes(searchQuery.toLowerCase());
     const matchesFilter = filter === 'all' || thread.status === filter;
-    return matchesSearch && matchesFilter;
+    const matchesFolder = folderFilter === null || thread.folderId === folderFilter;
+    return matchesSearch && matchesFilter && matchesFolder;
   });
+
+  const folderMap = new Map(folders.map(f => [f.id, f]));
 
   const copySessionId = (sessionId: string) => {
     navigator.clipboard.writeText(sessionId);
@@ -72,9 +84,12 @@ export default function SessionsView({
     }
   };
 
-  const getStatusBadge = (status: SessionStatus, isGlobal: boolean) => {
+  const getStatusBadge = (status: SessionStatus, isGlobal: boolean, isWearOs: boolean) => {
     if (isGlobal) {
        return <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded-full text-xs flex items-center"><Globe className="h-3 w-3 mr-1" /> Global</span>;
+    }
+    if (isWearOs) {
+      return <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-full text-xs flex items-center"><Watch className="h-3 w-3 mr-1" /> Wear OS</span>;
     }
     switch (status) {
       case 'favorite':
@@ -159,6 +174,35 @@ export default function SessionsView({
           </Button>
         </div>
         
+        {/* Folder filter row */}
+        {folders.length > 0 && (
+          <div className="mb-4 flex space-x-2 overflow-x-auto">
+            <Button
+              variant={folderFilter === null ? 'secondary' : 'outline'}
+              size="sm"
+              className={folderFilter === null ? 'bg-amber-100 text-amber-800' : 'border-amber-100 text-amber-800'}
+              onClick={() => setFolderFilter(null)}
+            >
+              All Folders
+            </Button>
+            {folders.map(folder => (
+              <Button
+                key={folder.id}
+                variant={folderFilter === folder.id ? 'secondary' : 'outline'}
+                size="sm"
+                className={`shrink-0 ${folderFilter === folder.id ? 'bg-amber-100 text-amber-800' : 'border-amber-100 text-amber-800'}`}
+                onClick={() => setFolderFilter(folderFilter === folder.id ? null : folder.id)}
+              >
+                <span
+                  className="w-2 h-2 rounded-full mr-1.5 shrink-0"
+                  style={{ backgroundColor: folder.color || '#d97706' }}
+                />
+                {folder.name}
+              </Button>
+            ))}
+          </div>
+        )}
+
         <div className="flex-1 overflow-hidden">
           <ScrollArea className="h-full">
             {filteredThreads.length === 0 ? (
@@ -167,18 +211,26 @@ export default function SessionsView({
               </div>
             ) : (
               filteredThreads.map(thread => {
-                const isGlobalSession = thread.id.startsWith('global-') || thread.metadata?.type === 'global';
-                return (
-                  <div key={thread.id} className="mb-4 p-3 bg-white rounded-lg border border-amber-100">
-                    <div className="flex justify-between items-center mb-2">
-                      <h4 className="font-medium text-amber-900 flex items-center">
-                         {isGlobalSession && <Globe className="h-4 w-4 mr-1.5 text-blue-500" />}
-                         {thread.title}
-                      </h4>
-                      <div className="flex">
-                        {getStatusBadge(thread.status, isGlobalSession)}
-                      </div>
-                    </div>
+                 const isGlobalSession = thread.id.startsWith('global-') || thread.metadata?.type === 'global';
+                 const isWearOsSession = thread.sessionId.startsWith('wearos-') || thread.metadata?.isWearOs === true;
+                 return (
+                   <div key={thread.id} className="mb-4 p-3 bg-white rounded-lg border border-amber-100">
+                     <div className="flex justify-between items-center mb-2">
+                       <h4 className="font-medium text-amber-900 flex items-center">
+                          {isGlobalSession && <Globe className="h-4 w-4 mr-1.5 text-blue-500" />}
+                          {isWearOsSession && !isGlobalSession && <Watch className="h-4 w-4 mr-1.5 text-amber-700" />}
+                          {thread.title}
+                       </h4>
+                       <div className="flex gap-1.5">
+                        {thread.folderId && folderMap.has(thread.folderId) && (
+                          <span className="px-2 py-0.5 rounded-full text-xs flex items-center border" style={{ borderColor: folderMap.get(thread.folderId)!.color || '#d97706', color: folderMap.get(thread.folderId)!.color || '#d97706' }}>
+                            <FolderIcon className="h-3 w-3 mr-1" />
+                            {folderMap.get(thread.folderId)!.name}
+                          </span>
+                        )}
+                         {getStatusBadge(thread.status, isGlobalSession, isWearOsSession)}
+                       </div>
+                     </div>
                     {!isGlobalSession && (
                        <div className="flex items-center justify-between text-xs text-gray-500 mb-3">
                          <div className="flex items-center">
@@ -236,6 +288,15 @@ export default function SessionsView({
                   </div>
                 );
               })
+            )}
+            {hasMoreThreads && onLoadMoreThreads && (
+              <button
+                onClick={onLoadMoreThreads}
+                disabled={isLoadingMoreThreads}
+                className="w-full text-sm text-amber-600 hover:text-amber-800 py-3 text-center disabled:opacity-50"
+              >
+                {isLoadingMoreThreads ? 'Loading...' : 'Load more sessions'}
+              </button>
             )}
           </ScrollArea>
         </div>

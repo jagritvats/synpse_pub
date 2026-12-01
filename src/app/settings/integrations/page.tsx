@@ -7,7 +7,7 @@ export default function IntegrationsPage() {
       <div>
         <h3 className="text-lg font-medium">Integrations</h3>
         <p className="text-sm text-gray-500">
-          Connect Synapse to external services to enhance its capabilities and expand your workspace.
+          Connect Synpse to external services to enhance its capabilities and expand your workspace.
         </p>
       </div>
       <IntegrationsCombined />
